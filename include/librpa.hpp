@@ -244,7 +244,9 @@ public:
     void set_scf_dimension(int nspins, int nkpts, int nstates, int nbasis, int nspinor = 1);
 
     /**
-     * @brief Set occupation numbers, eigenvalues, and Fermi level.
+     * @brief Set per-state band_out occupations, eigenvalues, and Fermi level.
+     * Normalized k-point weights are applied from the loaded mesh, or uniformly
+     * until a k grid is loaded later.
      * @param[in] nspins Number of spin channels.
      * @param[in] nkpts Number of k-points.
      * @param[in] nstates Number of states.

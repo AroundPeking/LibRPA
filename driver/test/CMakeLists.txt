@@ -21,6 +21,14 @@ target_link_libraries(test_bz_mapping PRIVATE librpa_file_reader)
 target_compile_options(test_bz_mapping PRIVATE -UNDEBUG)
 add_test(NAME test_bz_mapping COMMAND $<TARGET_FILE:test_bz_mapping>)
 
+add_executable(test_reader_2d_coulomb_head
+  test_reader_2d_coulomb_head.cpp
+  ../reader_2d_coulomb_head.cpp)
+if(LIBRPA_STD_FILESYSTEM_STDCXXFS)
+  target_link_libraries(test_reader_2d_coulomb_head PRIVATE stdc++fs)
+endif()
+add_test(NAME test_reader_2d_coulomb_head COMMAND $<TARGET_FILE:test_reader_2d_coulomb_head>)
+
 add_executable(
   test_reader_sternheimer_qpoints
   test_reader_sternheimer_qpoints.cpp
