@@ -737,7 +737,7 @@ void test_strict_2d_headwing_prefactors_use_inplane_area()
     require_double_close(librpa_int::strict_2d_head_prefactor(area), librpa_int::TWO_PI / area,
                          1e-14);
     require_double_close(librpa_int::strict_2d_wing_prefactor(area),
-                         2.0 * std::sqrt(librpa_int::TWO_PI / area), 1e-14);
+                         std::sqrt(librpa_int::TWO_PI / area), 1e-14);
 }
 
 void test_strict_2d_auxiliary_normalization_is_computed_from_basis_metadata()
@@ -2841,7 +2841,7 @@ void test_finite_temperature_dynamic_intraband_wing_uses_diagonal_lri_vertex(
     df.cal_wing(coefficients, 0.0, empty_vq);
 
     const double transformed_diagonal_vertex = 2.0;
-    const double dielectric_unit = 2.0 * std::sqrt(2.0 * librpa_int::TWO_PI);
+    const double dielectric_unit = std::sqrt(2.0 * librpa_int::TWO_PI);
     const double spin_prefactor = 2.0;
     const auto &static_wing_mu = df.get_static_intraband_chi0v_wing_mu();
     assert(static_wing_mu.size() == 1);
@@ -2878,7 +2878,7 @@ void test_fd_degenerate_headwing_is_basis_invariant(const BlacsCtxtHandler &blac
 #ifdef LIBRPA_USE_LIBRI
     const std::vector<double> omega{0.0, 0.5, 1.0};
     const double kbt = 1.0e-4;
-    const double unit = 2.0 * std::sqrt(2.0 * librpa_int::TWO_PI);
+    const double unit = std::sqrt(2.0 * librpa_int::TWO_PI);
     const double minus_fd_derivative = -librpa_int::fermi_dirac_derivative(0.0, kbt);
     // 4.2e-7 Ha reproduces a numerical Dirac-point splitting while remaining
     // far below the finite-temperature scale used in this test.
@@ -5196,6 +5196,69 @@ void test_abf_space_wing_rewrite_matches_coulomb_basis(const BlacsCtxtHandler &b
         require_double_close(max_err, 0.0, 1e-10);
     }
 }
+void test_metallic_static_intraband_wing_satisfies_cauchy_schwarz(const BlacsCtxtHandler &blacs_h)
+{
+#ifdef LIBRPA_USE_LIBRI
+    constexpr double kbt = 0.25;
+    MeanField mf(1, 1, 1, 1);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = 0.0;
+    mf.get_weight()[0](0, 0) = 1.0;
+    mf.set_fermi_dirac_reference(librpa_int::make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.0e-12));
+    auto &wfc = mf.get_eigenvectors()[0][0][0];
+    wfc.create(1, 1);
+    wfc(0, 0) = 1.0;
+
+    librpa_int::velocity_matrix_t velocity;
+    librpa_int::initialize_velocity_matrix(velocity, 1, 1, 1);
+    AtomicBasis basis_wfc({1});
+    AtomicBasis basis_abf({2});
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0});
+    pbc.set_kgrids_kvec(1, 1, 1, {0.0, 0.0, 0.0});
+    const std::vector<Vector3_Order<double>> kfrac{{0.0, 0.0, 0.0}};
+    const std::vector<double> omega{0.0, 0.5};
+    const atpair_k_cplx_mat_t empty_vq;
+    librpa_int::Cs_LRI coefficients;
+    coefficients.use_libri = true;
+    if (librpa_int::global::mpi_comm_global_h.is_root())
+        coefficients.data_libri[0][{0, {0, 0, 0}}] = make_two_auxiliary_value_tensor(1.0, 0.5);
+
+    diele_func df(mf, velocity, kfrac, basis_wfc, basis_abf, omega, 1, 1, 1, 2, pbc,
+                  librpa_int::global::mpi_comm_global_h, blacs_h);
+    df.init(0.0, empty_vq);
+    df.cal_head();
+    df.cal_wing(coefficients, 0.0, empty_vq);
+
+    ArrayDesc desc_coulomb(blacs_h);
+    desc_coulomb.init_square_blk(2, 2, 0, 0);
+    auto identity_sqrt_coulomb = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    for (int i = 0; i != 2; ++i)
+    {
+        const int iloc = desc_coulomb.indx_g2l_r(i);
+        const int jloc = desc_coulomb.indx_g2l_c(i);
+        if (iloc >= 0 && jloc >= 0) identity_sqrt_coulomb(iloc, jloc) = 1.0;
+    }
+    df.wing_mu_to_lambda(identity_sqrt_coulomb, desc_coulomb, 2);
+
+    const auto &static_wing = df.get_static_intraband_chi0v_wing();
+    assert(static_wing.size() == 1);
+    const double kappa_sq = df.get_static_intraband_screening_wavevector_squared();
+    // Single state at Fermi level with spin_prefactor = 2, -f'(0) = 1/(4*kbt) = 1,
+    // and regular transformed diagonal vertex a_lambda = 2.0 * 0.5 = 1.0:
+    // B = 1 - chi0v_body_intra = 1 + g_s * (-f') * |a_lambda|^2 = 3.0.
+    // Exact Cauchy-Schwarz Schur complement is kappa_sq / B > 0.
+    const double spin_times_minus_df = 2.0 / (4.0 * kbt);
+    const double regular_vertex = 1.0;
+    const double body_static = 1.0 + spin_times_minus_df * regular_vertex * regular_vertex;
+    const double schur_qminus2 = kappa_sq - std::norm(static_wing[0]) / body_static;
+    assert(schur_qminus2 > 0.0);
+    require_double_close(schur_qminus2, kappa_sq / body_static, 1.0e-12);
+#else
+    (void)blacs_h;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char *argv[])
@@ -5309,6 +5372,7 @@ int main(int argc, char *argv[])
         test_finite_temperature_static_metallic_rpa_gamma_path(blacs_h);
         test_complete_gamma_basis_bridge_with_mixed_charge_channel(blacs_h);
         test_finite_temperature_static_metallic_gw_gamma_path(blacs_h);
+        test_metallic_static_intraband_wing_satisfies_cauchy_schwarz(blacs_h);
         test_strict_2d_gamma_quadrature_is_ready_after_wing_initialization(blacs_h);
         test_wq_to_wr_symmetry_reduced_q_matches_full_bz();
         test_wq_to_wr_qmember_diagnostic_keeps_original_full_bz_weight();

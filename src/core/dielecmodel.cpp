@@ -1745,7 +1745,7 @@ double strict_2d_head_prefactor(const double inplane_cell_area)
 
 double strict_2d_wing_prefactor(const double inplane_cell_area)
 {
-    return 2.0 * std::sqrt(strict_2d_head_prefactor(inplane_cell_area));
+    return std::sqrt(strict_2d_head_prefactor(inplane_cell_area));
 }
 
 double strict_2d_physical_q(const double internal_q) { return TWO_PI * internal_q; }
@@ -2795,7 +2795,7 @@ double diele_func::cal_factor(std::string name)
     }
     if (name == "wing")
     {
-        return 2 * std::sqrt(2 * TWO_PI / primitive_cell_volume);
+        return std::sqrt(2 * TWO_PI / primitive_cell_volume);
     }
     throw std::logic_error("Unsupported value for head/wing factor");
 };
@@ -3141,7 +3141,7 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                             velocity[0](iunocc, iocc), velocity[1](iunocc, iocc),
                             velocity[2](iunocc, iocc)};
                         accumulate_wing_mu_for_pair(this->omega, velocity_unocc_occ, c_mn, egap,
-                                                    factor1, factor2, wing_mu_for_mu,
+                                                    2.0 * factor1, 2.0 * factor2, wing_mu_for_mu,
                                                     wing_mu_k_iomega0_for_mu);
                     }
                 }
@@ -3464,7 +3464,7 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
                                 velocity[0](iunocc, iocc), velocity[1](iunocc, iocc),
                                 velocity[2](iunocc, iocc)};
                             accumulate_wing_mu_for_pair(this->omega, velocity_unocc_occ, c_mn, egap,
-                                                        factor1, factor2, wing_mu_for_mu,
+                                                        2.0 * factor1, 2.0 * factor2, wing_mu_for_mu,
                                                         member_wing_mu_iomega0_for_mu);
                         }
                     }
