@@ -256,6 +256,7 @@ private:
     std::vector<double> q_gamma;
     double vol_gamma = 0.0;
     double strict_2d_pw_to_auxiliary_scale_ = 0.0;
+    matrix_m<std::complex<double>> last_strict_2d_lind_;
 
 public:
     bool use_2d_dielectric = false;
@@ -478,6 +479,10 @@ public:
     void rewrite_strict_2d_wc(matrix_m<std::complex<double>> &chi0_block, const int ifreq,
                               ArrayDesc &desc_nabf_nabf_opt,
                               const matrix_m<std::complex<double>> &regular_coulomb_basis);
+    void apply_strict_2d_multilayer_wc_correction(
+        matrix_m<std::complex<double>> &wc_abf_block, const int ifreq,
+        const matrix_m<std::complex<double>> &coul_eigen_block,
+        const ArrayDesc &desc_nabf_nabf_opt);
     std::complex<double> compute_rpa_trace_log_average(
         matrix_m<std::complex<double>> &response_block, const int ifreq, ArrayDesc &desc_response,
         const RpaHeadwingSettings &settings);

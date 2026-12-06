@@ -4745,9 +4745,341 @@ void diele_func::rewrite_strict_2d_wc(matrix_m<std::complex<double>> &chi0_block
     auto desc_body = get_body_inv(chi0_block, desc_nabf_nabf_opt);
     cal_strict_2d_wc(ifreq, desc_nabf_nabf_opt, desc_body, regular_coulomb_basis);
     assign_chi0(chi0_block, desc_nabf_nabf_opt);
+    this->last_strict_2d_lind_ = this->Lind.copy();
     this->chi0.clear();
     this->Lind.clear();
     this->body_inv.clear();
+}
+
+namespace
+{
+
+// Solve A * X = B for small n x n complex matrices (row-major) via partial-pivoting Gaussian elimination.
+void solve_small_complex_linear(const int n, std::vector<std::complex<double>> A,
+                                std::vector<std::complex<double>> &B)
+{
+    for (int col = 0; col < n; ++col)
+    {
+        int piv = col;
+        double maxv = std::abs(A[static_cast<std::size_t>(col) * n + col]);
+        for (int r = col + 1; r < n; ++r)
+        {
+            const double v = std::abs(A[static_cast<std::size_t>(r) * n + col]);
+            if (v > maxv)
+            {
+                maxv = v;
+                piv = r;
+            }
+        }
+        if (!(maxv > 1.0e-30))
+            throw std::logic_error("strict 2D multilayer Wc correction: singular layer matrix");
+        if (piv != col)
+        {
+            for (int j = col; j < n; ++j)
+                std::swap(A[static_cast<std::size_t>(col) * n + j],
+                          A[static_cast<std::size_t>(piv) * n + j]);
+            for (int j = 0; j < n; ++j)
+                std::swap(B[static_cast<std::size_t>(col) * n + j],
+                          B[static_cast<std::size_t>(piv) * n + j]);
+        }
+        const auto inv_diag = std::complex<double>(1.0, 0.0) /
+                              A[static_cast<std::size_t>(col) * n + col];
+        for (int j = col; j < n; ++j) A[static_cast<std::size_t>(col) * n + j] *= inv_diag;
+        for (int j = 0; j < n; ++j) B[static_cast<std::size_t>(col) * n + j] *= inv_diag;
+        for (int r = 0; r < n; ++r)
+        {
+            if (r == col) continue;
+            const auto fac = A[static_cast<std::size_t>(r) * n + col];
+            if (fac == std::complex<double>(0.0, 0.0)) continue;
+            for (int j = col; j < n; ++j)
+                A[static_cast<std::size_t>(r) * n + j] -=
+                    fac * A[static_cast<std::size_t>(col) * n + j];
+            for (int j = 0; j < n; ++j)
+                B[static_cast<std::size_t>(r) * n + j] -=
+                    fac * B[static_cast<std::size_t>(col) * n + j];
+        }
+    }
+}
+
+}  // namespace
+
+void diele_func::apply_strict_2d_multilayer_wc_correction(
+    matrix_m<std::complex<double>> &wc_abf_block, const int ifreq,
+    const matrix_m<std::complex<double>> &coul_eigen_block,
+    const ArrayDesc &desc_nabf_nabf_opt)
+{
+    if (!use_2d_dielectric || !strict_2d_coulomb_head_configured()) return;
+    const int natoms = static_cast<int>(atomic_basis_abf_.n_atoms);
+    if (natoms <= 1 || coord_frac.size() < static_cast<std::size_t>(natoms)) return;
+    if (last_strict_2d_lind_.nr() != 3 || last_strict_2d_lind_.nc() != 3) return;
+
+    // 1. Project atomic coordinates onto surface normal and unwrap periodically across vacuum gap.
+    const auto &a = pbc_.latvec;
+    const double nx_raw = a.e12 * a.e23 - a.e13 * a.e22;
+    const double ny_raw = a.e13 * a.e21 - a.e11 * a.e23;
+    const double nz_raw = a.e11 * a.e22 - a.e12 * a.e21;
+    const double area = std::sqrt(nx_raw * nx_raw + ny_raw * ny_raw + nz_raw * nz_raw);
+    if (!(area > 0.0) || !std::isfinite(area)) return;
+    const double nhx = nx_raw / area, nhy = ny_raw / area, nhz = nz_raw / area;
+    const double lz = std::abs(a.e31 * nhx + a.e32 * nhy + a.e33 * nhz);
+    if (!(lz > 0.0) || !std::isfinite(lz)) return;
+
+    std::vector<double> z_mod(static_cast<std::size_t>(natoms), 0.0);
+    for (int iat = 0; iat < natoms; ++iat)
+    {
+        const auto it = coord_frac.find(static_cast<atom_t>(iat));
+        if (it == coord_frac.end()) return;
+        const auto &f = it->second;
+        const double rx = f[0] * a.e11 + f[1] * a.e21 + f[2] * a.e31;
+        const double ry = f[0] * a.e12 + f[1] * a.e22 + f[2] * a.e32;
+        const double rz = f[0] * a.e13 + f[1] * a.e23 + f[2] * a.e33;
+        const double zp = rx * nhx + ry * nhy + rz * nhz;
+        double zm = zp - lz * std::floor(zp / lz);
+        if (zm >= lz) zm -= lz;
+        z_mod[static_cast<std::size_t>(iat)] = zm;
+    }
+
+    std::vector<int> z_order(static_cast<std::size_t>(natoms));
+    std::iota(z_order.begin(), z_order.end(), 0);
+    std::sort(z_order.begin(), z_order.end(), [&](int lhs, int rhs) {
+        return z_mod[static_cast<std::size_t>(lhs)] < z_mod[static_cast<std::size_t>(rhs)];
+    });
+
+    // Cut at the largest cyclic gap (the vacuum region) so the slab is contiguous.
+    int max_gap_idx = natoms - 1;
+    double max_gap = (lz - z_mod[static_cast<std::size_t>(z_order[natoms - 1])]) +
+                     z_mod[static_cast<std::size_t>(z_order[0])];
+    for (int k = 0; k < natoms - 1; ++k)
+    {
+        const double gap = z_mod[static_cast<std::size_t>(z_order[k + 1])] -
+                           z_mod[static_cast<std::size_t>(z_order[k])];
+        if (gap > max_gap)
+        {
+            max_gap = gap;
+            max_gap_idx = k;
+        }
+    }
+    std::vector<int> slab_order(static_cast<std::size_t>(natoms));
+    std::vector<double> atom_z(static_cast<std::size_t>(natoms), 0.0);
+    const int start_k = (max_gap_idx + 1) % natoms;
+    const double z_base = z_mod[static_cast<std::size_t>(z_order[start_k])];
+    for (int m = 0; m < natoms; ++m)
+    {
+        const int idx = z_order[static_cast<std::size_t>((start_k + m) % natoms)];
+        slab_order[static_cast<std::size_t>(m)] = idx;
+        double dz = z_mod[static_cast<std::size_t>(idx)] - z_base;
+        if (dz < 0.0) dz += lz;
+        atom_z[static_cast<std::size_t>(idx)] = dz;
+    }
+
+    // Automatic vdW layer clustering (4.2 Bohr threshold, identical to LibBSE).
+    constexpr double layer_gap_bohr = 4.2;
+    std::vector<int> atom_layer(static_cast<std::size_t>(natoms), 0);
+    int n_layers = 1;
+    for (int m = 1; m < natoms; ++m)
+    {
+        const double dz = atom_z[static_cast<std::size_t>(slab_order[m])] -
+                          atom_z[static_cast<std::size_t>(slab_order[m - 1])];
+        if (dz > layer_gap_bohr) ++n_layers;
+        atom_layer[static_cast<std::size_t>(slab_order[m])] = n_layers - 1;
+    }
+
+    // Exact zero-op early return for monolayers: preserves bit-for-bit monolayer results.
+    if (n_layers <= 1) return;
+
+    // 2. Gather global column 0 of coul_eigen_block (global monopole eigenvector u_0).
+    std::vector<std::complex<double>> u0(static_cast<std::size_t>(n_abf), {0.0, 0.0});
+    const int jlo0 = desc_nabf_nabf_opt.indx_g2l_c(0);
+    if (jlo0 >= 0)
+    {
+        for (int ilo = 0; ilo < desc_nabf_nabf_opt.m_loc(); ++ilo)
+        {
+            const int ig = desc_nabf_nabf_opt.indx_l2g_r(ilo);
+            if (ig >= 0 && ig < n_abf)
+                u0[static_cast<std::size_t>(ig)] = coul_eigen_block(ilo, jlo0);
+        }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, u0.data(), n_abf, MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+
+    // 3. Partition u_0 into disjoint orthonormal layer monopoles u_hat_l with weights N_l and z_l.
+    std::vector<int> abf_layer(static_cast<std::size_t>(n_abf), 0);
+    std::vector<double> layer_norm2(static_cast<std::size_t>(n_layers), 0.0);
+    std::vector<double> layer_z_num(static_cast<std::size_t>(n_layers), 0.0);
+    const auto &part_range = atomic_basis_abf_.get_part_range();
+    for (int iat = 0; iat < natoms; ++iat)
+    {
+        const int li = atom_layer[static_cast<std::size_t>(iat)];
+        const int off = static_cast<int>(part_range[static_cast<std::size_t>(iat)]);
+        const int nb = static_cast<int>(atomic_basis_abf_.get_atom_nb(iat));
+        double w_atom = 0.0;
+        for (int k = 0; k < nb; ++k)
+        {
+            const int ig = off + k;
+            abf_layer[static_cast<std::size_t>(ig)] = li;
+            w_atom += std::norm(u0[static_cast<std::size_t>(ig)]);
+        }
+        layer_norm2[static_cast<std::size_t>(li)] += w_atom;
+        layer_z_num[static_cast<std::size_t>(li)] += w_atom * atom_z[static_cast<std::size_t>(iat)];
+    }
+
+    std::vector<double> layer_norm(static_cast<std::size_t>(n_layers), 0.0);
+    std::vector<double> layer_z(static_cast<std::size_t>(n_layers), 0.0);
+    double sum_norm2 = 0.0;
+    for (int l = 0; l < n_layers; ++l)
+    {
+        if (!(layer_norm2[static_cast<std::size_t>(l)] > 1.0e-20)) return;
+        layer_norm[static_cast<std::size_t>(l)] = std::sqrt(layer_norm2[static_cast<std::size_t>(l)]);
+        layer_z[static_cast<std::size_t>(l)] =
+            layer_z_num[static_cast<std::size_t>(l)] / layer_norm2[static_cast<std::size_t>(l)];
+        sum_norm2 += layer_norm2[static_cast<std::size_t>(l)];
+    }
+    const double inv_total_norm = 1.0 / std::sqrt(sum_norm2);
+    for (int l = 0; l < n_layers; ++l) layer_norm[static_cast<std::size_t>(l)] *= inv_total_norm;
+
+    std::vector<std::complex<double>> u_hat(static_cast<std::size_t>(n_abf), {0.0, 0.0});
+    for (int ig = 0; ig < n_abf; ++ig)
+    {
+        const int li = abf_layer[static_cast<std::size_t>(ig)];
+        u_hat[static_cast<std::size_t>(ig)] =
+            u0[static_cast<std::size_t>(ig)] / std::sqrt(layer_norm2[static_cast<std::size_t>(li)]);
+    }
+
+    // 4. Compute rank-N_L differential Gamma-cell average:
+    //    Delta Wc_ML = (1/|Omega_Gamma|) \int_{\Omega_\Gamma} d^2q [ Wc_layer(q) - Wc_zero_thick(q) ]
+    //    using 5000 uniform angles x 16-pt Gauss-Legendre on [0, qmax(theta)].
+    static constexpr std::array<double, 16> gl_x = {
+        0.005299532504175034, 0.027712488463383712, 0.06718439880608414, 0.12229779582249848,
+        0.19106187779867812,  0.27099161117138630,  0.35919822461037054, 0.45249374508118130,
+        0.54750625491881870,  0.64080177538962946,  0.72900838882861370, 0.80893812220132188,
+        0.87770220417750152,  0.93281560119391586,  0.97228751153661629, 0.99470046749582497
+    };
+    static constexpr std::array<double, 16> gl_w = {
+        0.013576229705877047, 0.031126761969323946, 0.047579255841246392, 0.062314485627766936,
+        0.07479799440828837,  0.08457825969750127,  0.09130170752246179,  0.09472530522753425,
+        0.09472530522753425,  0.09130170752246179,  0.08457825969750127,  0.07479799440828837,
+        0.062314485627766936, 0.047579255841246392, 0.031126761969323946, 0.013576229705877047
+    };
+
+    const double s_scale = get_strict_2d_pw_to_auxiliary_scale();
+    const double c0 = TWO_PI * s_scale * s_scale;
+    const double gamma_area =
+        strict_2d_physical_gamma_cell_area(rpa_headwing_gamma_cell_volume(pbc_, true));
+    const int nleb = as_int(qw_leb.size());
+    const int nl = n_layers;
+    const int nl2 = nl * nl;
+
+    std::vector<std::complex<double>> delta_wc(static_cast<std::size_t>(nl2), {0.0, 0.0});
+
+#pragma omp parallel
+    {
+        std::vector<std::complex<double>> local_acc(static_cast<std::size_t>(nl2), {0.0, 0.0});
+        std::vector<double> vt(static_cast<std::size_t>(nl2), 0.0);
+        std::vector<std::complex<double>> lhs(static_cast<std::size_t>(nl2), {0.0, 0.0});
+        std::vector<std::complex<double>> rhs(static_cast<std::size_t>(nl2), {0.0, 0.0});
+
+#pragma omp for schedule(static)
+        for (int ileb = 0; ileb < nleb; ++ileb)
+        {
+            const double qmax = strict_2d_physical_q(q_gamma[static_cast<std::size_t>(ileb)]);
+            const auto a_schur = strict_2d_schur_coefficient(
+                last_strict_2d_lind_, qx_leb[static_cast<std::size_t>(ileb)],
+                qy_leb[static_cast<std::size_t>(ileb)]);
+            const double ang_pref = (qw_leb[static_cast<std::size_t>(ileb)] / gamma_area) *
+                                    qmax * qmax;
+            for (int igl = 0; igl < 16; ++igl)
+            {
+                const double xg = gl_x[static_cast<std::size_t>(igl)];
+                const double q = qmax * xg;
+                const double wt = ang_pref * xg * gl_w[static_cast<std::size_t>(igl)];
+                const auto gamma = (q * a_schur) / c0;
+                for (int i = 0; i < nl; ++i)
+                {
+                    for (int j = 0; j < nl; ++j)
+                    {
+                        const double dz = std::abs(layer_z[static_cast<std::size_t>(i)] -
+                                                   layer_z[static_cast<std::size_t>(j)]);
+                        const double v_ij = c0 * layer_norm[static_cast<std::size_t>(i)] *
+                                            layer_norm[static_cast<std::size_t>(j)] *
+                                            std::exp(-q * dz);
+                        const auto idx = static_cast<std::size_t>(i * nl + j);
+                        vt[idx] = v_ij;
+                        rhs[idx] = std::complex<double>(v_ij, 0.0);
+                        lhs[idx] = (i == j ? std::complex<double>(1.0, 0.0)
+                                           : std::complex<double>(0.0, 0.0)) +
+                                   gamma * v_ij;
+                    }
+                }
+                solve_small_complex_linear(nl, lhs, rhs);
+
+                const auto wc_zt_scalar = (-c0 * a_schur) / (std::complex<double>(1.0, 0.0) + a_schur * q);
+                const auto neg_a_over_c0 = -a_schur / c0;
+                for (int i = 0; i < nl; ++i)
+                {
+                    for (int j = 0; j < nl; ++j)
+                    {
+                        std::complex<double> v_dot_x{0.0, 0.0};
+                        for (int k = 0; k < nl; ++k)
+                            v_dot_x += vt[static_cast<std::size_t>(i * nl + k)] *
+                                       rhs[static_cast<std::size_t>(k * nl + j)];
+                        const auto wc_layer_ij = neg_a_over_c0 * v_dot_x;
+                        const auto wc_zt_ij = wc_zt_scalar *
+                                              layer_norm[static_cast<std::size_t>(i)] *
+                                              layer_norm[static_cast<std::size_t>(j)];
+                        local_acc[static_cast<std::size_t>(i * nl + j)] +=
+                            wt * (wc_layer_ij - wc_zt_ij);
+                    }
+                }
+            }
+        }
+
+#pragma omp critical
+        {
+            for (int k = 0; k < nl2; ++k)
+                delta_wc[static_cast<std::size_t>(k)] += local_acc[static_cast<std::size_t>(k)];
+        }
+    }
+
+    // Symmetrize delta_wc explicitly against tiny floating-point roundoff.
+    for (int i = 0; i < nl; ++i)
+    {
+        for (int j = i + 1; j < nl; ++j)
+        {
+            const auto avg = 0.5 * (delta_wc[static_cast<std::size_t>(i * nl + j)] +
+                                    delta_wc[static_cast<std::size_t>(j * nl + i)]);
+            delta_wc[static_cast<std::size_t>(i * nl + j)] = avg;
+            delta_wc[static_cast<std::size_t>(j * nl + i)] = avg;
+        }
+    }
+
+    // 5. Add Delta Wc_ML directly to local ABF-basis Wc(Gamma) block.
+#pragma omp parallel for schedule(static)
+    for (int jlo = 0; jlo < desc_nabf_nabf_opt.n_loc(); ++jlo)
+    {
+        const int jg = desc_nabf_nabf_opt.indx_l2g_c(jlo);
+        const int lj = abf_layer[static_cast<std::size_t>(jg)];
+        const auto ujg_conj = std::conj(u_hat[static_cast<std::size_t>(jg)]);
+        for (int ilo = 0; ilo < desc_nabf_nabf_opt.m_loc(); ++ilo)
+        {
+            const int ig = desc_nabf_nabf_opt.indx_l2g_r(ilo);
+            const int li = abf_layer[static_cast<std::size_t>(ig)];
+            wc_abf_block(ilo, jlo) +=
+                delta_wc[static_cast<std::size_t>(li * nl + lj)] *
+                u_hat[static_cast<std::size_t>(ig)] * ujg_conj;
+        }
+    }
+
+    if (ifreq == 0 && comm_h.is_root())
+    {
+        std::cout << "Applied strict 2D multilayer rank-" << n_layers
+                  << " finite-thickness Gamma-cell Wc correction (c0=" << c0 << "):" << std::endl;
+        for (int l = 0; l < n_layers; ++l)
+            std::cout << "  layer " << l << ": z=" << layer_z[static_cast<std::size_t>(l)]
+                      << " Bohr, N_l=" << layer_norm[static_cast<std::size_t>(l)] << std::endl;
+        std::cout << "  Delta Wc_ML(iomega=0) [0,0]=" << delta_wc[0].real()
+                  << " Ha, [0," << (n_layers - 1) << "]="
+                  << delta_wc[static_cast<std::size_t>(n_layers - 1)].real()
+                  << " Ha" << std::endl;
+    }
 }
 
 std::complex<double> compute_rpa_body_schur(

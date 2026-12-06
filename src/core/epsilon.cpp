@@ -3060,6 +3060,8 @@ std::map<double, std::map<Vector3_Order<double>, Matz>> compute_Wc_freq_q(
                                                 desc_nabf_nabf_opt.desc, coul_eigen_block.ptr(), 1,
                                                 1, desc_nabf_nabf_opt.desc, C_ZERO,
                                                 chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc);
+                    df_headwing->apply_strict_2d_multilayer_wc_correction(
+                        chi0_block, ifreq, coul_eigen_block, desc_nabf_nabf_opt);
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
                     if (use_gpu_replace_scalapack && chi0_block.size())
                         ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, chi0_block_ptr,

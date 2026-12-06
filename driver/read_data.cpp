@@ -747,6 +747,8 @@ void read_headwing_input(const string &dir_path, bool need_wing,
     pds->p_headwing->debug = librpa_int::global::should_output(LIBRPA_VERBOSE_DEBUG);
     // Symmetry-aware head/wing uses the same active k-list as the main LibRPA
     // path: full BZ without symmetry, IBZ with input k-star metadata.
+    for (const auto &[atom, c] : pds->atoms.coords_frac)
+        pds->p_headwing->coord_frac[atom] = {c.x, c.y, c.z};
     if (use_headwing_symmetry && pds->symmetry_context.available &&
         !pds->symmetry_context.kstars.empty())
     {
