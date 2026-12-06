@@ -459,6 +459,8 @@ std::unique_ptr<diele_func> make_analytic_headwing(Dataset &ds, const LibrpaOpti
     // rewrites the weights to uniform ones, so the collinear branch is the only user.
     optical->ibz_occupations_star_weighted = !use_full_bz_frame && !optical->use_soc;
     optical->debug = global::should_output(LIBRPA_VERBOSE_DEBUG);
+    for (const auto &[atom, c] : ds.atoms.coords_frac)
+        optical->coord_frac[atom] = {c.x, c.y, c.z};
     if (use_headwing_symmetry && ds.symmetry_context.available &&
         !ds.symmetry_context.kstars.empty())
     {
