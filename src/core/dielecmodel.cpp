@@ -5051,34 +5051,43 @@ void diele_func::apply_strict_2d_multilayer_wc_correction(
         }
     }
 
-    // 5. Add Delta Wc_ML directly to local ABF-basis Wc(Gamma) block.
+    // 5. Project Delta Wc_ML onto the symmetric head mode |u_0><u_0| only.
+    //    All (N_L - 1) antisymmetric interlayer modes already live in the regular
+    //    Coulomb body (screened by cal_strict_2d_wc via body_inv - I), so adding
+    //    the full rank-N_L matrix here would double-count antisymmetric screening.
+    std::complex<double> delta_wc_head{0.0, 0.0};
+    for (int i = 0; i < nl; ++i)
+        for (int j = 0; j < nl; ++j)
+            delta_wc_head += layer_norm[static_cast<std::size_t>(i)] *
+                             layer_norm[static_cast<std::size_t>(j)] *
+                             delta_wc[static_cast<std::size_t>(i * nl + j)];
+
 #pragma omp parallel for schedule(static)
     for (int jlo = 0; jlo < desc_nabf_nabf_opt.n_loc(); ++jlo)
     {
         const int jg = desc_nabf_nabf_opt.indx_l2g_c(jlo);
-        const int lj = abf_layer[static_cast<std::size_t>(jg)];
-        const auto ujg_conj = std::conj(u_hat[static_cast<std::size_t>(jg)]);
+        const auto u0j_conj = std::conj(u0[static_cast<std::size_t>(jg)] * inv_total_norm);
         for (int ilo = 0; ilo < desc_nabf_nabf_opt.m_loc(); ++ilo)
         {
             const int ig = desc_nabf_nabf_opt.indx_l2g_r(ilo);
-            const int li = abf_layer[static_cast<std::size_t>(ig)];
             wc_abf_block(ilo, jlo) +=
-                delta_wc[static_cast<std::size_t>(li * nl + lj)] *
-                u_hat[static_cast<std::size_t>(ig)] * ujg_conj;
+                delta_wc_head * (u0[static_cast<std::size_t>(ig)] * inv_total_norm) * u0j_conj;
         }
     }
 
     if (ifreq == 0 && comm_h.is_root())
     {
-        std::cout << "Applied strict 2D multilayer rank-" << n_layers
-                  << " finite-thickness Gamma-cell Wc correction (c0=" << c0 << "):" << std::endl;
+        std::cout << "Applied strict 2D multilayer head-projected (" << n_layers
+                  << "-layer) finite-thickness Gamma-cell Wc correction (c0=" << c0 << "):"
+                  << std::endl;
         for (int l = 0; l < n_layers; ++l)
             std::cout << "  layer " << l << ": z=" << layer_z[static_cast<std::size_t>(l)]
                       << " Bohr, N_l=" << layer_norm[static_cast<std::size_t>(l)] << std::endl;
-        std::cout << "  Delta Wc_ML(iomega=0) [0,0]=" << delta_wc[0].real()
-                  << " Ha, [0," << (n_layers - 1) << "]="
+        std::cout << "  Delta Wc_ML_head(iomega=0)=" << delta_wc_head.real()
+                  << " Ha (full [0,0]=" << delta_wc[0].real()
+                  << ", [0," << (n_layers - 1) << "]="
                   << delta_wc[static_cast<std::size_t>(n_layers - 1)].real()
-                  << " Ha" << std::endl;
+                  << " Ha)" << std::endl;
     }
 }
 
