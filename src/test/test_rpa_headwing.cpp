@@ -4331,17 +4331,17 @@ void test_finite_temperature_3d_gw_preserves_wing_mu_after_projection(
         return std::max<std::size_t>(
             1, static_cast<std::size_t>(d.lld()) * static_cast<std::size_t>(d.n_loc()));
     };
-    auto factor = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
-    std::vector<std::complex<double>> scratch(
-        std::max<std::size_t>({buf_size(desc_coulomb), buf_size(desc_y), buf_size(desc_wing)}),
-        {0.0, 0.0});
+    const std::size_t work_count =
+        std::max<std::size_t>({buf_size(desc_coulomb), buf_size(desc_y), buf_size(desc_wing)});
+    std::vector<std::complex<double>> factor(work_count, {0.0, 0.0});
+    std::vector<std::complex<double>> scratch(work_count, {0.0, 0.0});
     std::vector<std::complex<double>> small_mat(
         std::max<std::size_t>(buf_size(desc_small), buf_size(desc_cart)), {0.0, 0.0});
     auto zero_wing = init_local_mat<std::complex<double>>(desc_wing, MAJOR::COL);
-    df.rewrite_eps_abf_space(eps_with_wing.ptr(), factor.ptr(), scratch.data(), small_mat.data(),
+    df.rewrite_eps_abf_space(eps_with_wing.ptr(), factor.data(), scratch.data(), small_mat.data(),
                              complement.ptr(), weighted_wing.ptr(), 1, desc_coulomb, desc_y,
                              desc_wing, desc_small, desc_cart);
-    df.rewrite_eps_abf_space(eps_zero_wing.ptr(), factor.ptr(), scratch.data(), small_mat.data(),
+    df.rewrite_eps_abf_space(eps_zero_wing.ptr(), factor.data(), scratch.data(), small_mat.data(),
                              complement.ptr(), zero_wing.ptr(), 1, desc_coulomb, desc_y,
                              desc_wing, desc_small, desc_cart);
     double max_wing_effect = 0.0;

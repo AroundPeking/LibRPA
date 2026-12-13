@@ -41,6 +41,7 @@ std::vector<Z> run(int symmetry_flags, int nk, bool ibz_input = false,
     {
         for (int ik = 0; ik < nk; ++ik) loaded_full_indices.push_back(ik);
     }
+    const int n_loaded_kpoints = static_cast<int>(loaded_full_indices.size());
     std::vector<double> kpoints, energies, occupations, kweights;
     constexpr double BETA = 8, MU = 0.1;
     for (const int ik_full : loaded_full_indices)
@@ -48,17 +49,18 @@ std::vector<Z> run(int symmetry_flags, int nk, bool ibz_input = false,
         kpoints.insert(kpoints.end(), {2 * pi * ik_full / (4 * nk), 0, 0});
         const double weight = 1.0 / nk;
         kweights.push_back(ibz_input && ik_full == 1 ? 2 * weight : weight);
+        // librpa_set_wg_ekb_efermi divides wg by nkpts; for IBZ supply N_IBZ * weight_k * f_i.
+        const double occ_scale = ibz_input ? n_loaded_kpoints * kweights.back() : 1.0;
         for (double e : {-0.2, 0.4})
         {
             energies.push_back(e + 0.03 * std::cos(2 * pi * ik_full / nk));
-            occupations.push_back(2.0 / (1 + std::exp(BETA * (energies.back() - MU))));
+            occupations.push_back(occ_scale * 2.0 / (1 + std::exp(BETA * (energies.back() - MU))));
         }
     }
     if (ibz_input)
         h.set_kgrids_kvec(nk, 1, 1, kpoints, kweights);
     else
         h.set_kgrids_kvec(nk, 1, 1, kpoints);
-    const int n_loaded_kpoints = static_cast<int>(loaded_full_indices.size());
     if (ibz_input && (ds->pbc.klist.size() != 2 || ds->pbc.klist_full.size() != 3))
         throw std::runtime_error("IBZ k-grid input did not retain the complete BvK mesh");
     h.set_scf_dimension(1, n_loaded_kpoints, 2, 2);
