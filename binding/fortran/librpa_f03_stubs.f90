@@ -99,6 +99,8 @@ module librpa_f03
    integer, parameter, public :: LIBRPA_TFGRID_MINIMAX = 3              !< Minimax grid
    integer, parameter, public :: LIBRPA_TFGRID_EVENSPACED = 4           !< Evenly spaced
    integer, parameter, public :: LIBRPA_TFGRID_EVENSPACED_TF = 5        !< Evenly spaced in time-frequency
+   integer, parameter, public :: LIBRPA_TFGRID_SPLIT_GL = 6             !< Split Gauss-Legendre
+   integer, parameter, public :: LIBRPA_TFGRID_FD_MATSUBARA = 7         !< Finite-beta Matsubara
    !> @}
 
    !> @name Methods on the time-frequency grid
@@ -160,6 +162,8 @@ module librpa_f03
       integer :: tfgrids_type
       !> Number of frequency integration grid points.
       integer :: nfreq
+      !> Number of imaginary-time points for the finite-beta Matsubara grid.
+      integer :: ntau
       !> Minimum frequency for grid generation, in Hartree.
       real(dp) :: tfgrids_freq_min
       !> Frequency interval for even-spaced grids, in Hartree.
@@ -349,6 +353,13 @@ module librpa_f03
          ! Input
          procedure :: set_scf_dimension => librpa_set_scf_dimension
          procedure :: set_wg_ekb_efermi => librpa_set_wg_ekb_efermi
+         procedure :: set_fermi_dirac_reference => librpa_set_fermi_dirac_reference
+         procedure :: clear_fermi_dirac_reference => librpa_clear_fermi_dirac_reference
+         procedure :: set_external_thermal_time_grid => librpa_set_external_thermal_time_grid
+         procedure :: set_external_thermal_rpa_grid => librpa_set_external_thermal_rpa_grid
+         procedure :: clear_external_thermal_time_grid => librpa_clear_external_thermal_time_grid
+         procedure :: set_external_thermal_gw_grid => librpa_set_external_thermal_gw_grid
+         procedure :: clear_external_thermal_gw_grid => librpa_clear_external_thermal_gw_grid
          procedure :: set_wfc => librpa_set_wfc
          procedure :: set_wfc_spinor => librpa_set_wfc_spinor
          procedure :: set_ao_basis_wfc => librpa_set_ao_basis_wfc
@@ -576,6 +587,86 @@ contains
       real(dp), intent(in) :: efermi
       call error_on_call("librpa_set_wg_ekb_efermi")
    end subroutine librpa_set_wg_ekb_efermi
+
+   !> @brief Enable an explicit Fermi-Dirac occupation reference.
+   subroutine librpa_set_fermi_dirac_reference(this, kbt_ha, chemical_potential_ha, &
+                                                max_occupation_per_band, occupation_tolerance)
+      implicit none
+      class(LibrpaHandler), intent(inout) :: this
+      real(dp), intent(in) :: kbt_ha, chemical_potential_ha
+      real(dp), intent(in) :: max_occupation_per_band, occupation_tolerance
+      call error_on_call("librpa_set_fermi_dirac_reference")
+   end subroutine librpa_set_fermi_dirac_reference
+
+   !> @brief Return to the legacy occupation model.
+   subroutine librpa_clear_fermi_dirac_reference(this)
+      implicit none
+      class(LibrpaHandler), intent(inout) :: this
+      call error_on_call("librpa_clear_fermi_dirac_reference")
+   end subroutine librpa_clear_fermi_dirac_reference
+
+   !> @brief Copy a bosonic integral-normalized time transform, shape (ntau,nfreq).
+   !> Times are in inverse Hartree, strictly within (0,beta). The second index
+   !> selects consecutive Matsubara modes, with index 1 denoting zero frequency.
+   !> The convention is exp(+i*nu*tau); beta and wmax must match the FD spectrum.
+   !> This does not provide sparse-frequency sum weights or thermal GW transforms.
+   subroutine librpa_set_external_thermal_time_grid(this, beta_ha_inv, wmax_ha, tolerance, times, transform)
+      implicit none
+      class(LibrpaHandler), intent(inout) :: this
+      real(dp), intent(in) :: beta_ha_inv, wmax_ha, tolerance
+      real(dp), intent(in) :: times(:)
+      complex(dp), intent(in) :: transform(:,:)
+      call error_on_call("librpa_set_external_thermal_time_grid")
+   end subroutine librpa_set_external_thermal_time_grid
+
+   !> @brief Copy a sparse thermal RPA quadrature including its tail.
+   !> Transform shape is (ntau,nfreq), with integral normalization and exp(+i*nu*tau).
+   !> frequency_indices are zero-based bosonic indices, strictly increasing from zero.
+   !> Signed correlation_weights include the full sum; the static weight is 1/(2*beta).
+   !> rpa_wmax_ha >= wmax_ha; the latter covers all same-spin SCF energy differences.
+   !> This does not enable thermal GW. The existing clear method clears either grid.
+   subroutine librpa_set_external_thermal_rpa_grid( &
+         this, beta_ha_inv, wmax_ha, rpa_wmax_ha, tolerance, times, &
+         frequency_indices, correlation_weights, transform)
+      implicit none
+      class(LibrpaHandler), intent(inout) :: this
+      real(dp), intent(in) :: beta_ha_inv, wmax_ha, rpa_wmax_ha, tolerance
+      real(dp), intent(in) :: times(:), correlation_weights(:)
+      integer, intent(in) :: frequency_indices(:)
+      complex(dp), intent(in) :: transform(:,:)
+      call error_on_call("librpa_set_external_thermal_rpa_grid")
+   end subroutine librpa_set_external_thermal_rpa_grid
+
+   !> @brief Clear the external time transform, retaining the FD reference.
+   subroutine librpa_clear_external_thermal_time_grid(this)
+      implicit none
+      class(LibrpaHandler), intent(inout) :: this
+      call error_on_call("librpa_clear_external_thermal_time_grid")
+   end subroutine librpa_clear_external_thermal_time_grid
+
+   !> @brief Copy independent complex GW operators (does not enable thermal GW).
+   !> Fortran B shape is (nboson,ntau); F shape is (ntau,nfermion).
+   !> These match C row-major B[ntau][nboson] and F[nfermion][ntau].
+   !> Signed integer labels m and n are passed unchanged, NOT shifted by one:
+   !> nu=2*pi*m/beta, omega=(2*n+1)*pi/beta. See the C API for validation.
+   subroutine librpa_set_external_thermal_gw_grid( &
+         this, beta_ha_inv, g_wmax_ha, w_wmax_ha, sigma_wmax_ha, tolerance, &
+         times, bosonic_indices, fermionic_indices, b, f)
+      implicit none
+      class(LibrpaHandler), intent(inout) :: this
+      real(dp), intent(in) :: beta_ha_inv, g_wmax_ha, w_wmax_ha, sigma_wmax_ha, tolerance
+      real(dp), intent(in) :: times(:)
+      integer, intent(in) :: bosonic_indices(:), fermionic_indices(:)
+      complex(dp), intent(in) :: b(:,:), f(:,:)
+      call error_on_call("librpa_set_external_thermal_gw_grid")
+   end subroutine librpa_set_external_thermal_gw_grid
+
+   !> @brief Clear GW operators, retaining the response grid and FD reference.
+   subroutine librpa_clear_external_thermal_gw_grid(this)
+      implicit none
+      class(LibrpaHandler), intent(inout) :: this
+      call error_on_call("librpa_clear_external_thermal_gw_grid")
+   end subroutine librpa_clear_external_thermal_gw_grid
 
    !> @brief Set the wave-function expansion coefficients
    !>

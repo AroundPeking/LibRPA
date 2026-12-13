@@ -282,7 +282,9 @@ public:
     void set_scf_dimension(int nspins, int nkpts, int nstates, int nbasis, int nspinor = 1);
 
     /**
-     * @brief Set occupation numbers, eigenvalues, and Fermi level.
+     * @brief Set per-state band_out occupations, eigenvalues, and Fermi level.
+     * Normalized k-point weights are applied from the loaded mesh, or uniformly
+     * until a k grid is loaded later.
      * @param[in] nspins Number of spin channels.
      * @param[in] nkpts Number of k-points.
      * @param[in] nstates Number of states.
@@ -292,6 +294,39 @@ public:
      */
     void set_wg_ekb_efermi(int nspins, int nkpts, int nstates, const double *wg, const double *ekb,
                            double efermi);
+
+    /** @brief Enable an explicit Fermi-Dirac occupation reference. */
+    void set_fermi_dirac_reference(double kbt_ha, double chemical_potential_ha,
+                                   double max_occupation_per_band,
+                                   double occupation_tolerance);
+
+    /** @brief Return to the legacy occupation model. */
+    void clear_fermi_dirac_reference();
+
+    /** @brief Copy an external row-major complex bosonic time transform; see the C API. */
+    void set_external_thermal_time_grid(
+        double beta_ha_inv, double wmax_ha, double tolerance, int nfreq, int ntau,
+        const double *times, const double *transform_real, const double *transform_imag);
+
+    /** @brief Copy a sparse thermal RPA quadrature including its tail; see the C API. */
+    void set_external_thermal_rpa_grid(
+        double beta_ha_inv, double wmax_ha, double rpa_wmax_ha, double tolerance,
+        int nfreq, int ntau, const double *times, const int *frequency_indices,
+        const double *correlation_weights, const double *transform_real,
+        const double *transform_imag);
+
+    /** @brief Clear the external transform without changing the FD reference. */
+    void clear_external_thermal_time_grid();
+
+    /** @brief Copy independent complex GW operators; see C API for supported thermal routes. */
+    void set_external_thermal_gw_grid(
+        double beta_ha_inv, double g_wmax_ha, double w_wmax_ha, double sigma_wmax_ha,
+        double tolerance, int ntau, int nboson, int nfermion, const double *times,
+        const int *bosonic_indices, const int *fermionic_indices, const double *b_real,
+        const double *b_imag, const double *f_real, const double *f_imag);
+
+    /** @brief Clear only external GW operators. */
+    void clear_external_thermal_gw_grid();
 
     /**
      * @brief Set wavefunction coefficients from separate real and imaginary arrays.

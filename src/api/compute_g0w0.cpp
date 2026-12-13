@@ -27,6 +27,7 @@
 #include "../core/meanfield.h"
 #include "../core/qpe_solver.h"
 #include "../core/timefreq.h"
+#include "../core/thermal_gw_prepare.h"
 #include "../io/fs.h"
 #include "../io/global_io.h"
 #include "../math/complexmatrix.h"
@@ -121,6 +122,10 @@ GwAnaconGrid make_gw_anacon_grid(
                                 && opts.anacon_nfreq != source_nfreq;
     const bool use_new_grid_type = opts.anacon_tfgrids_type != LIBRPA_TFGRID_UNSET
                                    && opts.anacon_tfgrids_type != source_grid_type;
+    if (source_grid_type == LIBRPA_TFGRID_FD_MATSUBARA &&
+        (use_new_nfreq || use_new_grid_type))
+        throw LIBRPA_RUNTIME_ERROR(
+            "thermal GW continuation uses the supplied fermionic grid; legacy resampling is disabled");
     if (!use_new_nfreq && !use_new_grid_type)
     {
         return {make_imagfreqs(source_freq_nodes), false};
@@ -712,7 +717,72 @@ void librpa_int::api::build_gw_sigma_for_task(
     using librpa_int::global::lib_printf;
 
     const auto opts = resolve_linear_algebra_options(input_opts);
-    auto* pds = &dataset;
+    auto *pds = &dataset;
+    int thermal_input = opts.tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA ||
+                        pds->mf.get_fermi_dirac_reference().enabled ||
+                        bool(pds->external_thermal_gw_grid);
+    MPI_Allreduce(MPI_IN_PLACE, &thermal_input, 1, MPI_INT, MPI_MAX, pds->comm_h.comm);
+    const bool thermal = thermal_input != 0;
+    if (thermal)
+    {
+        std::string preflight_error;
+        try
+        {
+            const bool strict_2d = opts.use_2d_dielectric == LIBRPA_SWITCH_ON;
+            const auto unsupported = [](const char *reason)
+            {
+                throw LIBRPA_RUNTIME_ERROR(
+                    std::string("Finite-temperature GW is not yet supported ") +
+                    "for this input: " + reason);
+            };
+            if (opts.tfgrids_type != LIBRPA_TFGRID_FD_MATSUBARA ||
+                !pds->mf.get_fermi_dirac_reference().enabled || !pds->external_thermal_gw_grid)
+                unsupported(
+                    "an FD reference, fd_matsubara and an external GW transform are required");
+            if (pds->mf.get_n_spinor() != 1 || opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
+                unsupported(
+                    "the reference route requires scalar spin and replicated SCF");
+            const auto n_bvk_kpoints = static_cast<std::size_t>(pds->pbc.get_n_cells_bvk());
+            if (pds->pbc.klist.empty() ||
+                pds->pbc.klist.size() != static_cast<std::size_t>(pds->mf.get_n_kpoints()) ||
+                pds->pbc.kfrac_list.size() != static_cast<std::size_t>(pds->mf.get_n_kpoints()))
+                unsupported("SCF k-point data are missing or inconsistent");
+            if (pds->pbc.klist_full.size() != n_bvk_kpoints ||
+                pds->pbc.kfrac_list_full.size() != n_bvk_kpoints)
+                unsupported("SCF k-star metadata must cover the complete BvK grid");
+            if (pds->pbc.klist.size() < pds->pbc.klist_full.size() &&
+                (opts.use_symmetry_exx != LIBRPA_SWITCH_ON ||
+                 opts.use_symmetry_rpa != LIBRPA_SWITCH_ON ||
+                 opts.use_symmetry_gw != LIBRPA_SWITCH_ON))
+                unsupported("a symmetry-reduced SCF k grid requires EXX, RPA, and GW symmetry");
+            if (pds->atoms.size() == 0 || pds->atoms.size() != pds->basis_wfc.n_atoms ||
+                pds->basis_aux.n_atoms != pds->basis_wfc.n_atoms ||
+                pds->basis_wfc.nb_total != pds->mf.get_n_aos())
+                unsupported("complete geometry and atom-local AO/auxiliary bases are required");
+            if (opts.option_dielect_func == 4 ||
+                opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON ||
+                (!strict_2d && std::getenv("LIBRPA_DIRECT_COMPRESSED_SIGC_DIAG")))
+                unsupported(
+                    "use the 3D CPU screened-matrix route without unsupported diagnostics");
+            if (opts.parallel_routing != LIBRPA_ROUTING_AUTO &&
+                opts.parallel_routing != LIBRPA_ROUTING_LIBRI)
+                unsupported("the thermal self-energy uses LibRI routing");
+            validate_external_thermal_gw_grid_reference(*pds, *pds->external_thermal_gw_grid);
+        }
+        catch (const std::exception &error)
+        {
+            preflight_error = error.what();
+        }
+        int failed = !preflight_error.empty();
+        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, pds->comm_h.comm);
+        if (failed)
+        {
+            if (preflight_error.empty())
+                preflight_error = "Finite-temperature GW is not yet supported for this input "
+                                  "on another MPI rank";
+            throw LIBRPA_RUNTIME_ERROR(preflight_error);
+        }
+    }
     const bool debug = global::should_output(LIBRPA_VERBOSE_DEBUG);
     if (opts.replace_w_head == LIBRPA_SWITCH_ON && opts.option_dielect_func == 53 &&
         opts.use_2d_dielectric == LIBRPA_SWITCH_ON)
@@ -736,6 +806,15 @@ void librpa_int::api::build_gw_sigma_for_task(
             "GW self-energy requires a grid with time nodes, such as tfgrids_type = minimax");
     if (opts.chi0_method == LIBRPA_METHOD_CONVENTIONAL)
         throw LIBRPA_RUNTIME_ERROR("GW does not support chi0_method = conventional");
+    if (thermal)
+    {
+        const auto requested = pds->external_thermal_gw_grid->transform.get_bosonic_frequencies_ha();
+        const auto &available = pds->tfg.get_freq_nodes();
+        for (double frequency : requested)
+            if (std::none_of(available.begin(), available.end(), [frequency](double value)
+                { return std::abs(value - std::abs(frequency)) <= 1e-12 * std::max(1.0, std::abs(frequency)); }))
+                throw LIBRPA_RUNTIME_ERROR("thermal GW bosonic sample missing from chi0 frequency grid");
+    }
     if (opts.replace_w_head == LIBRPA_SWITCH_ON
         && (opts.option_dielect_func == 0 || opts.option_dielect_func == 5)
         && !pds->epsmacs_imagfreq.empty()
@@ -754,7 +833,8 @@ void librpa_int::api::build_gw_sigma_for_task(
     if (routing == LIBRPA_ROUTING_AUTO)
     {
         const int n_atoms = pds->atoms.size();
-        routing = decide_auto_routing(n_atoms, opts.nfreq * pds->pbc.get_n_cells_bvk());
+        routing = thermal ? LIBRPA_ROUTING_LIBRI :
+                            decide_auto_routing(n_atoms, opts.nfreq * pds->pbc.get_n_cells_bvk());
     }
     if (on_response && routing != LIBRPA_ROUTING_LIBRI)
         throw LIBRPA_INVALID_ARGUMENT("shared GW/cRPA requires LIBRI response routing");
@@ -939,7 +1019,7 @@ void librpa_int::api::build_gw_sigma_for_task(
 
     std::map<double, atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old>
         Wc_freq_q_atom_pair;
-    if (use_shrink_abfs)
+    if (use_shrink_abfs && !thermal)
     {
         // A full-BZ mean-field input may still use representative q points for
         // screening. The atom-pair CT/unfold/FT path uses pbc.klist_coul and
@@ -994,13 +1074,38 @@ void librpa_int::api::build_gw_sigma_for_task(
                 std::stringstream ss;
                 ss << "Wcfq_ifreq_" << ifreq << "_iq_" << iq << ".csc";
                 const auto fn = librpa_int::path_as_directory(opts.output_dir) + ss.str();
-                write_matrix_elsi_csc_parallel(fn, Wc, pds->desc_abf, 1e-15);
+                write_matrix_elsi_csc_parallel(fn, Wc, wc_desc_abf, 1e-15);
             }
         }
     }
 
     initialize_ds_g0w0(*pds, opts);
     profiler.start("g0w0_sigc_IJ", "Build real-space correlation self-energy");
+    if (thermal)
+    {
+        try
+        {
+            const auto &transform = pds->external_thermal_gw_grid->transform;
+            auto signed_wc =
+                prepare_thermal_wc(pds->comm_h, Wc_freq_q, pds->pbc, transform, wc_desc_abf,
+                                   pds->desc_abf, use_shrink_abfs ? &pds->sinvS : nullptr,
+                                   &chi0.qpoint_view(), &pds->symmetry_context, &pds->basis_aux);
+            Wc_freq_q.clear();
+            auto sigma = pds->p_g0w0->build_thermal_spacetime(
+                pds->basis_aux, pds->cs_data, std::move(signed_wc), pds->desc_abf, transform);
+            pds->p_g0w0->set_thermal_sigc(std::move(sigma));
+        }
+        catch (...)
+        {
+            pds->p_g0w0.reset();
+            profiler.stop("g0w0_sigc_IJ");
+            profiler.stop("api_build_g0w0_sigma");
+            throw;
+        }
+        profiler.stop("g0w0_sigc_IJ");
+        profiler.stop("api_build_g0w0_sigma");
+        return;
+    }
     // HACK: choice of space-time is hard-coded. May need to change when more approaches are implemented
     pds->p_g0w0->build_spacetime(
         routing, pds->basis_aux, pds->cs_data, Wc_freq_q, pds->desc_abf,
@@ -1060,7 +1165,7 @@ void librpa_get_g0w0_qpe_kgrid(LibrpaHandler *h, const LibrpaOptions *p_opts, co
         write_sigc_matrices_KS_binary(*pds, opts.output_dir, "kgrid");
 
     std::vector<int> iks_collect;
-    const auto freq_nodes = pds->tfg.get_freq_nodes();
+    const auto freq_nodes = pds->p_g0w0->get_sigc_frequency_nodes();
     const bool publish_local_values =
         opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON || pds->blacs_h.myid == 0;
     const auto sigc_diag = collect_sigc_diag_to_callers(
@@ -1218,7 +1323,7 @@ void librpa_get_g0w0_spectral_function_kgrid(
         write_sigc_matrices_KS_binary(*pds, opts.output_dir, "kgrid");
 
     std::vector<int> iks_collect;
-    const auto freq_nodes = pds->tfg.get_freq_nodes();
+    const auto freq_nodes = pds->p_g0w0->get_sigc_frequency_nodes();
     const bool publish_local_values =
         opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON || pds->blacs_h.myid == 0;
     const auto sigc_diag = collect_sigc_diag_to_callers(
@@ -1287,7 +1392,7 @@ void librpa_get_g0w0_qpe_band_k(LibrpaHandler *h, const LibrpaOptions *p_opts, c
                                       "band_" + std::to_string(pds->band_data_id));
 
     std::vector<int> iks_collect;
-    const auto freq_nodes = pds->tfg.get_freq_nodes();
+    const auto freq_nodes = pds->p_g0w0->get_sigc_frequency_nodes();
     const bool publish_local_values =
         opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON || pds->blacs_h.myid == 0;
     const auto sigc_diag = collect_sigc_diag_to_callers(
@@ -1455,7 +1560,7 @@ void librpa_get_g0w0_spectral_function_band_k(
                                       "band_" + std::to_string(pds->band_data_id));
 
     std::vector<int> iks_collect;
-    const auto freq_nodes = pds->tfg.get_freq_nodes();
+    const auto freq_nodes = pds->p_g0w0->get_sigc_frequency_nodes();
     const bool publish_local_values =
         opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON || pds->blacs_h.myid == 0;
     const auto sigc_diag = collect_sigc_diag_to_callers(

@@ -10,6 +10,7 @@
 #include <complex>
 #include <cstring>
 #include <map>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -23,10 +24,12 @@
 #include "../io/stl_io_helper.h"
 #include "../math/matrix.h"
 #include "../math/vector3_order.h"
+#include "../core/thermal_occupation.h"
 #include "../utils/constants.h"
 #include "../utils/error.h"
 #include "../utils/profiler.h"
 #include "instance_manager.h"
+#include "dataset_helper.h"
 
 // External headers and stubs
 #ifdef LIBRPA_USE_LIBRI
@@ -157,6 +160,7 @@ void librpa_set_scf_dimension(LibrpaHandler* h, int nspins, int nkpts, int nstat
     profiler.start(tname, LIBRPA_VERBOSE_DEBUG);
 
     auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->is_scf_eigocc_set = false;
 
     auto &meanfield = pds->mf;
     // Local dimensions, currently not used
@@ -223,17 +227,25 @@ void librpa_set_wg_ekb_efermi(LibrpaHandler* h, int nspins, int nkpts, int nstat
     auto pds = librpa_int::api::get_dataset_instance(h);
     auto &meanfield = pds->mf;
 
+    if (pds->mf.get_fermi_dirac_reference().enabled)
+        librpa_int::validate_fermi_dirac_chemical_potential(
+            pds->mf.get_fermi_dirac_reference(), efermi);
+
     meanfield.get_efermi() = efermi;
     auto& eskb = meanfield.get_eigenvals();
     auto& swg = meanfield.get_weight();
+    auto& swg_unweighted = meanfield.get_unweighted_weight();
     int length_kb = nkpts * nstates;
     for (int is = 0; is != nspins; is++)
     {
         memcpy(eskb[is].c, ekb + length_kb * is, length_kb * sizeof(double));
         memcpy(swg[is].c, wg + length_kb * is, length_kb * sizeof(double));
+        memcpy(swg_unweighted[is].c, wg + length_kb * is, length_kb * sizeof(double));
         // Normalize occupations by the number of k points.
         swg[is] *= (1.0 / nkpts);
     }
+    pds->is_scf_eigocc_set = true;
+    if (pds->external_thermal_gw_grid) pds->invalidate_compute_objects();
 
     double emin, emax;
     pds->mf.get_E_min_max(emin, emax);
@@ -249,6 +261,186 @@ void librpa_set_wg_ekb_efermi(LibrpaHandler* h, int nspins, int nkpts, int nstat
     pds->comm_h.barrier();
 
     profiler.stop(tname);
+}
+
+void librpa_set_fermi_dirac_reference(LibrpaHandler* h,
+                                      const double kbt_ha,
+                                      const double chemical_potential_ha,
+                                      const double max_occupation_per_band,
+                                      const double occupation_tolerance)
+{
+    auto pds = librpa_int::api::get_dataset_instance(h);
+    auto reference = librpa_int::make_fermi_dirac_reference(
+        kbt_ha, chemical_potential_ha, max_occupation_per_band, occupation_tolerance);
+    if (pds->is_scf_eigocc_set)
+        librpa_int::validate_fermi_dirac_chemical_potential(reference, pds->mf.get_efermi());
+    pds->mf.set_fermi_dirac_reference(reference);
+    pds->invalidate_compute_objects();
+}
+
+void librpa_clear_fermi_dirac_reference(LibrpaHandler* h)
+{
+    auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->mf.clear_fermi_dirac_reference();
+    pds->invalidate_compute_objects();
+}
+
+void librpa_set_external_thermal_time_grid(LibrpaHandler* h, double beta_ha_inv, double wmax_ha,
+                                           double tolerance, int nfreq, int ntau,
+                                           const double* times, const double* transform_real,
+                                           const double* transform_imag)
+{
+    const int max_dimension = std::numeric_limits<int>::max();
+    if (nfreq <= 0 || ntau <= 0 || nfreq > max_dimension / ntau || nfreq > max_dimension / nfreq ||
+        !times || !transform_real || !transform_imag)
+        throw LIBRPA_RUNTIME_ERROR("invalid external thermal grid dimensions or null arrays");
+    auto pds = librpa_int::api::get_dataset_instance(h);
+    auto grid = std::make_unique<librpa_int::ExternalThermalTimeGrid>();
+    grid->beta_ha_inv = beta_ha_inv;
+    grid->wmax_ha = wmax_ha;
+    grid->tolerance = tolerance;
+    librpa_int::validate_external_thermal_time_grid_reference(*pds, *grid);
+    grid->times.assign(times, times + ntau);
+    grid->transform.create(nfreq, ntau);
+    for (int i = 0; i < nfreq * ntau; ++i)
+        grid->transform.c[i] = {transform_real[i], transform_imag[i]};
+    librpa_int::TFGrids validated(nfreq);
+    validated.set_finite_beta_time_grid(grid->times, beta_ha_inv, grid->transform);
+
+    // A constant in imaginary time integrates to beta at n=0 and zero otherwise.
+    for (int n = 0; n < nfreq; ++n)
+    {
+        std::complex<double> integral = 0.0;
+        for (int j = 0; j < ntau; ++j) integral += grid->transform(n, j);
+        const double expected = n == 0 ? beta_ha_inv : 0.0;
+        if (!std::isfinite(integral.real()) || !std::isfinite(integral.imag()) ||
+            std::abs(integral - expected) / beta_ha_inv > std::max(1e-10, 10.0 * tolerance))
+            throw LIBRPA_RUNTIME_ERROR(
+                "external thermal transform fails constant-mode normalization");
+    }
+    pds->external_thermal_time_grid = std::move(grid);
+    pds->invalidate_compute_objects();
+}
+
+void librpa_set_external_thermal_rpa_grid(
+    LibrpaHandler* h, double beta_ha_inv, double wmax_ha, double rpa_wmax_ha,
+    double tolerance, int nfreq, int ntau, const double* times,
+    const int* frequency_indices, const double* correlation_weights,
+    const double* transform_real, const double* transform_imag)
+{
+    const int max_dimension = std::numeric_limits<int>::max();
+    if (nfreq <= 0 || ntau <= 0 || nfreq > max_dimension / ntau || nfreq > max_dimension / nfreq ||
+        !times || !frequency_indices || !correlation_weights || !transform_real || !transform_imag)
+        throw LIBRPA_RUNTIME_ERROR("invalid external thermal RPA grid dimensions or null arrays");
+    auto pds = librpa_int::api::get_dataset_instance(h);
+    auto grid = std::make_unique<librpa_int::ExternalThermalTimeGrid>();
+    grid->beta_ha_inv = beta_ha_inv;
+    grid->wmax_ha = wmax_ha;
+    grid->rpa_wmax_ha = rpa_wmax_ha;
+    grid->tolerance = tolerance;
+    if (!std::isfinite(rpa_wmax_ha) || rpa_wmax_ha < wmax_ha)
+        throw LIBRPA_RUNTIME_ERROR("external thermal RPA grid requires finite rpa_wmax >= wmax");
+    librpa_int::validate_external_thermal_time_grid_reference(*pds, *grid);
+    grid->times.assign(times, times + ntau);
+    grid->frequency_indices.assign(frequency_indices, frequency_indices + nfreq);
+    grid->correlation_weights.assign(correlation_weights, correlation_weights + nfreq);
+    grid->transform.create(nfreq, ntau);
+    for (int i = 0; i < nfreq * ntau; ++i)
+        grid->transform.c[i] = {transform_real[i], transform_imag[i]};
+    librpa_int::TFGrids validated(nfreq);
+    validated.set_finite_beta_rpa_grid(grid->times, beta_ha_inv, grid->frequency_indices,
+                                     grid->correlation_weights, grid->transform);
+
+    // Test the constant mode separately from the core node/weight validation.
+    for (int row = 0; row < nfreq; ++row)
+    {
+        std::complex<double> integral = 0.0;
+        for (int col = 0; col < ntau; ++col) integral += grid->transform(row, col);
+        const double expected = grid->frequency_indices[row] == 0 ? beta_ha_inv : 0.0;
+        if (!std::isfinite(integral.real()) || !std::isfinite(integral.imag()) ||
+            std::abs(integral - expected) / beta_ha_inv > std::max(1e-10, 10.0 * tolerance))
+            throw LIBRPA_RUNTIME_ERROR(
+                "external thermal transform fails constant-mode normalization");
+    }
+    pds->external_thermal_time_grid = std::move(grid);
+    pds->invalidate_compute_objects();
+}
+
+void librpa_clear_external_thermal_time_grid(LibrpaHandler* h)
+{
+    auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->external_thermal_time_grid.reset();
+    pds->invalidate_compute_objects();
+}
+
+void librpa_set_external_thermal_gw_grid(LibrpaHandler* h, double beta_ha_inv, double g_wmax_ha,
+                                         double w_wmax_ha, double sigma_wmax_ha, double tolerance,
+                                         int ntau, int nboson, int nfermion, const double* times,
+                                         const int* bosonic_indices, const int* fermionic_indices,
+                                         const double* b_real, const double* b_imag,
+                                         const double* f_real, const double* f_imag)
+{
+    using namespace librpa_int;
+    const int max_dimension = std::numeric_limits<int>::max();
+    if (ntau <= 0 || nboson <= 0 || nfermion <= 0 || nboson > max_dimension / ntau ||
+        nfermion > max_dimension / ntau || !times || !bosonic_indices || !fermionic_indices ||
+        !b_real || !b_imag || !f_real || !f_imag)
+        throw LIBRPA_RUNTIME_ERROR("invalid external thermal GW grid dimensions or null arrays");
+    for (double bound : {g_wmax_ha, w_wmax_ha, sigma_wmax_ha})
+        if (!std::isfinite(bound) || bound <= 0.0)
+            throw LIBRPA_RUNTIME_ERROR(
+                "external thermal GW grid requires positive finite spectral bounds");
+    const double support_sum = g_wmax_ha + w_wmax_ha;
+    if (!std::isfinite(support_sum) ||
+        sigma_wmax_ha < support_sum * (1.0 - 64 * std::numeric_limits<double>::epsilon()))
+        throw LIBRPA_RUNTIME_ERROR(
+            "external thermal GW grid requires sigma_wmax >= g_wmax + w_wmax");
+    if (!std::isfinite(tolerance) || tolerance <= 0.0 || tolerance >= 1.0)
+        throw LIBRPA_RUNTIME_ERROR("external thermal GW grid tolerance must be in (0,1)");
+    if (!std::isfinite(beta_ha_inv * sigma_wmax_ha))
+        throw LIBRPA_RUNTIME_ERROR("external thermal GW grid requires finite beta*sigma_wmax");
+    auto pds = api::get_dataset_instance(h);
+    const std::vector<int> bosons(bosonic_indices, bosonic_indices + nboson);
+    const std::vector<int> fermions(fermionic_indices, fermionic_indices + nfermion);
+    // Use wider integers for partner arithmetic, including INT_MIN.
+    const std::set<long long> b_labels(bosons.begin(), bosons.end());
+    const std::set<long long> f_labels(fermions.begin(), fermions.end());
+    if (!b_labels.count(0))
+        throw LIBRPA_RUNTIME_ERROR("external thermal GW grid requires the bosonic zero mode");
+    for (auto label : b_labels)
+        if (!b_labels.count(-label))
+            throw LIBRPA_RUNTIME_ERROR(
+                "external thermal GW grid requires paired signed bosonic labels");
+    for (auto label : f_labels)
+        if (!f_labels.count(-label - 1))
+            throw LIBRPA_RUNTIME_ERROR(
+                "external thermal GW grid requires paired signed fermionic labels");
+    ComplexMatrix b(ntau, nboson), f(nfermion, ntau);
+    for (int i = 0; i < b.size; ++i) b.c[i] = {b_real[i], b_imag[i]};
+    for (int i = 0; i < f.size; ++i) f.c[i] = {f_real[i], f_imag[i]};
+    auto grid = std::make_unique<ExternalThermalGWGrid>(ExternalThermalGWGrid{
+        g_wmax_ha, w_wmax_ha, sigma_wmax_ha, tolerance,
+        ThermalGWTransform(beta_ha_inv, std::vector<double>(times, times + ntau), bosons, fermions,
+                           b, f)});
+    validate_external_thermal_gw_grid_reference(*pds, *grid);
+    const int zero_column = std::find(bosons.begin(), bosons.end(), 0) - bosons.begin();
+    for (int j = 0; j < ntau; ++j)
+    {
+        const auto static_mode = beta_ha_inv * b(j, zero_column);
+        if (!std::isfinite(static_mode.real()) || !std::isfinite(static_mode.imag()) ||
+            std::abs(static_mode - 1.0) > 1e-10)
+            throw LIBRPA_RUNTIME_ERROR(
+                "external thermal GW B fails static normalization beta*B_zero=1");
+    }
+    pds->external_thermal_gw_grid = std::move(grid);
+    pds->invalidate_compute_objects();
+}
+
+void librpa_clear_external_thermal_gw_grid(LibrpaHandler* h)
+{
+    auto pds = librpa_int::api::get_dataset_instance(h);
+    pds->external_thermal_gw_grid.reset();
+    pds->invalidate_compute_objects();
 }
 
 void librpa_set_wfc(LibrpaHandler* h, int ispin, int ik, int nstates_local, int nbasis_local,

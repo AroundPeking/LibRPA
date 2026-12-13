@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -66,6 +67,50 @@ namespace librpa_int
 
 using std::vector;
 
+bool disable_sigc_rspace_symmetry_diagnostic_requested(const char *value)
+{
+    if (value == nullptr || value[0] == '\0')
+    {
+        return false;
+    }
+    if (std::string(value) == "enabled")
+    {
+        return true;
+    }
+    throw std::invalid_argument(
+        "LIBRPA_DISABLE_SIGC_RSPACE_SYMMETRY_DIAG accepts only the explicit value 'enabled'");
+}
+
+bool should_use_sigc_rspace_symmetry(const bool symmetry_available, const bool band_space_complete,
+                                     const char *disable_value, const char *qmember_value)
+{
+    const bool single_q_member = qmember_value != nullptr && qmember_value[0] != '\0';
+    return symmetry_available && band_space_complete &&
+           !disable_sigc_rspace_symmetry_diagnostic_requested(disable_value) && !single_q_member;
+}
+
+bool should_enter_wc_rf_collective(const bool output_wc_rf, const bool local_frequency_available)
+{
+    (void)local_frequency_available;
+    return output_wc_rf;
+}
+
+bool direct_compressed_sigc_diagnostic_requested(const char *value)
+{
+    if (value == nullptr || value[0] == '\0') return false;
+    if (std::string(value) == "enabled") return true;
+    throw std::invalid_argument(
+        "LIBRPA_DIRECT_COMPRESSED_SIGC_DIAG accepts only the explicit value 'enabled'");
+}
+
+bool should_contract_sigc_in_compressed_abfs(const bool use_shrink_abfs, const char *value)
+{
+    const bool requested = direct_compressed_sigc_diagnostic_requested(value);
+    if (requested && !use_shrink_abfs)
+        throw std::invalid_argument("LIBRPA_DIRECT_COMPRESSED_SIGC_DIAG requires use_shrink_abfs");
+    return requested;
+}
+
 static int infer_target_n_bands(
     const MpiCommHandler &comm_h,
     const std::map<int, std::map<int, std::map<int, ComplexMatrix>>> &wfc_target,
@@ -112,6 +157,34 @@ static void add_phase_weighted_sigc_ijk(const Vector3_Order<int> &R_bvk,
     sigc_weighted *= phase;
     sigc_ijk += sigc_weighted;
 }
+
+#ifdef LIBRPA_USE_LIBRI
+using ThermalSigcTensorMap =
+    std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>>;
+
+// LibRI has completed all four GWc C C-dagger contraction sectors in every
+// input tensor. Only then may different real-space images be folded onto the
+// original BvK representative.
+static ThermalSigcTensorMap fold_tetrahedron_sigc_R(
+    const ThermalSigcTensorMap &unfolded, const Vector3_Order<int> &bvk_period)
+{
+    ThermalSigcTensorMap folded;
+    for (const auto &[i, blocks] : unfolded)
+        for (const auto &[jR, tensor] : blocks)
+        {
+            const Vector3_Order<int> R{jR.second[0], jR.second[1], jR.second[2]};
+            const auto R_folded = fold_tetrahedron_unfolded_translation(R, bvk_period);
+            const std::pair<int, std::array<int, 3>> key{
+                jR.first, {R_folded.x, R_folded.y, R_folded.z}};
+            auto &target = folded[i][key];
+            if (target.empty())
+                target = tensor.copy();
+            else
+                target += tensor;
+        }
+    return folded;
+}
+#endif
 
 static void add_weighted_sigc_R(std::map<Vector3_Order<int>, Matz> &R_sigc_shift,
                                 const Vector3_Order<int> &R_bvk,
@@ -354,11 +427,101 @@ static void read_indexed_sigc(std::ifstream &ifs, const std::string &fn, const A
             throw LIBRPA_RUNTIME_ERROR("overlapping SigC checkpoint payloads: " + fn);
 }
 
-static bool use_symmetry_ibz_root_projection(
-    const SymmetryContext& ctx,
-    const PeriodicBoundaryData& pbc,
-    const int n_target_kpoints,
-    const int n_meanfield_kpoints)
+struct ThermalSigcGridMetadata
+{
+    double beta_ha_inv = 0.0;
+    double chemical_potential_ha = 0.0;
+    std::vector<int> fermionic_indices;
+    bool collected_unique_blocks = false;
+};
+
+static ThermalSigcGridMetadata read_thermal_sigc_grid_metadata(const std::string &input_dir)
+{
+    const auto filename = path_as_directory(input_dir) + "Sigc_fermionic_grid.dat";
+    std::ifstream input(filename);
+    if (!input) throw LIBRPA_RUNTIME_ERROR("cannot open thermal Sigma grid file: " + filename);
+
+    ThermalSigcGridMetadata metadata;
+    bool has_beta = false;
+    bool has_chemical_potential = false;
+    int expected_ifreq = 0;
+    std::string line;
+    while (std::getline(input, line))
+    {
+        if (line.empty()) continue;
+        if (line[0] == '#')
+        {
+            if (line.find("collected_unique_blocks true") != std::string::npos)
+                metadata.collected_unique_blocks = true;
+
+            std::istringstream header(line.substr(1));
+            std::string key;
+            double value = 0.0;
+            if (!(header >> key >> value)) continue;
+            if (key == "beta_ha_inv")
+            {
+                if (has_beta)
+                    throw LIBRPA_RUNTIME_ERROR("duplicate beta in thermal Sigma grid: " + filename);
+                metadata.beta_ha_inv = value;
+                has_beta = true;
+            }
+            else if (key == "chemical_potential_ha")
+            {
+                if (has_chemical_potential)
+                    throw LIBRPA_RUNTIME_ERROR(
+                        "duplicate chemical potential in thermal Sigma grid: " + filename);
+                metadata.chemical_potential_ha = value;
+                has_chemical_potential = true;
+            }
+            continue;
+        }
+
+        std::istringstream row(line);
+        int ifreq = -1;
+        int fermionic_n = -1;
+        double omega_ha = 0.0;
+        std::string extra;
+        if (!(row >> ifreq >> fermionic_n >> omega_ha) || (row >> extra) ||
+            ifreq != expected_ifreq || fermionic_n < 0 || !std::isfinite(omega_ha))
+            throw LIBRPA_RUNTIME_ERROR("invalid thermal Sigma grid row in: " + filename);
+        if (!metadata.fermionic_indices.empty() && fermionic_n <= metadata.fermionic_indices.back())
+            throw LIBRPA_RUNTIME_ERROR("fermionic labels must increase in thermal Sigma grid: " +
+                                       filename);
+        metadata.fermionic_indices.push_back(fermionic_n);
+        ++expected_ifreq;
+    }
+    if (!input.eof())
+        throw LIBRPA_RUNTIME_ERROR("failed while reading thermal Sigma grid file: " + filename);
+    if (!has_beta || !has_chemical_potential || !std::isfinite(metadata.beta_ha_inv) ||
+        metadata.beta_ha_inv <= 0.0 || !std::isfinite(metadata.chemical_potential_ha) ||
+        metadata.fermionic_indices.empty())
+        throw LIBRPA_RUNTIME_ERROR("incomplete thermal Sigma grid metadata in: " + filename);
+
+    ThermalFrequencyGrid grid(metadata.beta_ha_inv, metadata.fermionic_indices, true);
+    input.clear();
+    input.seekg(0);
+    while (std::getline(input, line))
+    {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream row(line);
+        int ifreq = -1;
+        int fermionic_n = -1;
+        double omega_ha = 0.0;
+        row >> ifreq >> fermionic_n >> omega_ha;
+        const double expected_omega = grid.get_frequencies_ha().at(as_size(ifreq));
+        const double tolerance =
+            1e-12 * std::max({1.0, std::abs(omega_ha), std::abs(expected_omega)});
+        if (std::abs(omega_ha - expected_omega) > tolerance)
+            throw LIBRPA_RUNTIME_ERROR("Matsubara frequency disagrees with beta and label in: " +
+                                       filename);
+    }
+    return metadata;
+}
+
+static bool use_symmetry_ibz_root_projection(const SymmetryContext &ctx,
+                                             const PeriodicBoundaryData &pbc,
+                                             const int n_target_kpoints,
+                                             const int n_meanfield_kpoints)
 {
     return ctx.available && !ctx.kstars.empty()
         && pbc.klist.size() < static_cast<std::size_t>(pbc.get_n_cells_bvk())
@@ -748,6 +911,11 @@ void G0W0::reset_rspace()
 {
     sigc_is_f_IJ_R.clear();
     is_rspace_built_ = false;
+    is_thermal_sigc_ = false;
+    sigc_beta_ha_inv_ = 0.0;
+    sigc_chemical_potential_ha_ = 0.0;
+    sigc_frequency_nodes_.clear();
+    sigc_fermionic_indices_.clear();
 }
 
 void G0W0::reset_kspace()
@@ -756,8 +924,425 @@ void G0W0::reset_kspace()
     sigc_kspace_source_.clear();
 }
 
+std::vector<double> G0W0::get_sigc_frequency_nodes() const
+{
+    return is_thermal_sigc_ ? sigc_frequency_nodes_ : tfg.get_freq_nodes();
+}
+
+int G0W0::get_sigc_frequency_index(const double frequency) const
+{
+    if (!is_thermal_sigc_) return tfg.get_freq_index(frequency);
+    const auto it =
+        std::lower_bound(sigc_frequency_nodes_.begin(), sigc_frequency_nodes_.end(), frequency);
+    if (!std::isfinite(frequency) || it == sigc_frequency_nodes_.end() || *it != frequency)
+        throw LIBRPA_RUNTIME_ERROR("frequency not found on the positive fermionic Sigma grid");
+    return static_cast<int>(std::distance(sigc_frequency_nodes_.begin(), it));
+}
+
+void G0W0::set_thermal_sigc(ThermalSigcRspace result)
+{
+    const auto &grid = result.fermionic_grid;
+    const double beta = grid.get_beta_ha_inv();
+    const auto &labels = grid.get_indices();
+    const auto &frequencies = grid.get_frequencies_ha();
+    const auto collective_check = [&](const auto &check)
+    {
+        std::string message;
+        try
+        {
+            check();
+        }
+        catch (const std::exception &error)
+        {
+            message = error.what();
+        }
+        int failed = !message.empty();
+        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, comm_h.comm);
+        if (failed)
+            throw std::invalid_argument(
+                "thermal Sigma import: " +
+                (message.empty() ? "invalid input on another rank" : message));
+    };
+
+    std::map<int, double> signed_frequencies;
+    collective_check(
+        [&]
+        {
+            const auto &fd = mf.get_fermi_dirac_reference();
+            if (!fd.enabled || !std::isfinite(fd.kbt_ha) || fd.kbt_ha <= 0.0 ||
+                !std::isfinite(beta * fd.kbt_ha) || std::abs(beta * fd.kbt_ha - 1.0) > 1e-10)
+                throw std::invalid_argument("positive finite beta does not match the FD reference");
+            if (!grid.is_fermionic())
+                throw std::invalid_argument("requires a fermionic frequency grid");
+            if (!std::isfinite(result.chemical_potential_ha) ||
+                !std::isfinite(fd.chemical_potential_ha))
+                throw std::invalid_argument("requires a finite FD chemical potential");
+            validate_fermi_dirac_chemical_potential(fd, result.chemical_potential_ha);
+            validate_fermi_dirac_chemical_potential(fd, mf.get_efermi());
+            if (mf.get_n_spinor() != 1) throw std::invalid_argument("requires scalar spin");
+            // Spatially reduced contractions have already restored full AO/R
+            // blocks; the import and its ordinary distributed sum are unchanged.
+            if (use_symmetry_context && pbc.klist.size() < pbc.klist_full.size() &&
+                (!symmetry_context.available ||
+                 symmetry_context.kstars.size() != static_cast<std::size_t>(mf.get_n_kpoints()) ||
+                 symmetry_context.count_kstar_members() !=
+                     static_cast<std::size_t>(pbc.get_n_cells_bvk())))
+                throw std::invalid_argument(
+                    "self-energy symmetry import requires complete SCF k-star metadata");
+            if (mf.get_n_spins() <= 0 || atbasis_wfc.n_atoms == 0 ||
+                atbasis_wfc.nb_total != mf.get_n_aos())
+                throw std::invalid_argument("invalid AO/spin dimensions");
+            if (labels.empty() || labels.size() != frequencies.size() ||
+                labels.size() > std::size_t(std::numeric_limits<int>::max()))
+                throw std::invalid_argument("requires nonempty signed fermionic labels");
+            bool has_positive = false;
+            for (std::size_t i = 0; i < labels.size(); ++i)
+            {
+                signed_frequencies.emplace(labels[i], frequencies[i]);
+                has_positive = has_positive || labels[i] >= 0;
+            }
+            if (!has_positive)
+                throw std::invalid_argument("requires at least one positive fermionic sample");
+            for (const auto &[spin, samples] : result.blocks)
+            {
+                if (spin < 0 || spin >= mf.get_n_spins())
+                    throw std::invalid_argument("spin index is out of range");
+                for (const auto &[n, pairs] : samples)
+                {
+                    if (signed_frequencies.count(n) == 0)
+                        throw std::invalid_argument("sample label is not on the supplied grid");
+                    for (const auto &[ij, cells] : pairs)
+                    {
+                        if (ij.first >= atbasis_wfc.n_atoms || ij.second >= atbasis_wfc.n_atoms)
+                            throw std::invalid_argument("atom index is out of range");
+                        const auto ni = atbasis_wfc.get_atom_nb(ij.first);
+                        const auto nj = atbasis_wfc.get_atom_nb(ij.second);
+                        for (const auto &[r, block] : cells)
+                        {
+                            if (pbc.get_R_index(r) < 0)
+                                throw std::invalid_argument("R is not on the SCF BvK grid");
+                            if (ni == 0 || nj == 0 || block.nr() != ni || block.nc() != nj ||
+                                block.size() != ni * nj || !block.sptr() ||
+                                block.sptr()->size() != ni * nj ||
+                                (block.major() != MAJOR::ROW && block.major() != MAJOR::COL))
+                                throw std::invalid_argument("invalid atom-local AO block storage");
+                            for (std::size_t i = 0; i < block.size(); ++i)
+                                if (!std::isfinite(block.ptr()[i].real()) ||
+                                    !std::isfinite(block.ptr()[i].imag()))
+                                    throw std::invalid_argument("nonfinite signed Sigma sample");
+                        }
+                    }
+                }
+            }
+        });
+
+    // Metadata must agree before rank-local sparse blocks enter projection collectives.
+    const int local_shape[]{mf.get_n_spins(), mf.get_n_aos(), as_int(atbasis_wfc.n_atoms),
+                            as_int(labels.size())};
+    int root_shape[4];
+    std::copy(local_shape, local_shape + 4, root_shape);
+    MPI_Bcast(root_shape, 4, MPI_INT, 0, comm_h.comm);
+    collective_check(
+        [&]
+        {
+            if (!std::equal(local_shape, local_shape + 4, root_shape))
+                throw std::invalid_argument("basis/spin/grid dimensions differ across ranks");
+        });
+    const double local_metadata[]{
+        beta, result.chemical_potential_ha, mf.get_fermi_dirac_reference().kbt_ha,
+        mf.get_fermi_dirac_reference().chemical_potential_ha, mf.get_efermi()};
+    double root_metadata[5];
+    std::copy(local_metadata, local_metadata + 5, root_metadata);
+    MPI_Bcast(root_metadata, 5, MPI_DOUBLE, 0, comm_h.comm);
+    auto root_labels = labels;
+    MPI_Bcast(root_labels.data(), root_shape[3], MPI_INT, 0, comm_h.comm);
+    auto root_frequencies = frequencies;
+    MPI_Bcast(root_frequencies.data(), root_shape[3], MPI_DOUBLE, 0, comm_h.comm);
+    std::vector<int> atom_sizes;
+    for (std::size_t i = 0; i < atbasis_wfc.n_atoms; ++i)
+        atom_sizes.push_back(as_int(atbasis_wfc.get_atom_nb(i)));
+    auto root_atom_sizes = atom_sizes;
+    MPI_Bcast(root_atom_sizes.data(), root_shape[2], MPI_INT, 0, comm_h.comm);
+    collective_check(
+        [&]
+        {
+            if (!std::equal(local_metadata, local_metadata + 5, root_metadata) ||
+                root_labels != labels || root_frequencies != frequencies ||
+                root_atom_sizes != atom_sizes)
+                throw std::invalid_argument(
+                    "FD metadata, labels or atom-local sizes differ across ranks");
+        });
+
+    SigcRspaceMap imported;
+    std::vector<double> positive_nodes;
+    std::vector<int> positive_labels;
+    collective_check(
+        [&]
+        {
+            for (const auto &[n, omega] : signed_frequencies)
+            {
+                if (n < 0) continue;
+                positive_nodes.push_back(omega);
+                positive_labels.push_back(n);
+                for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+                {
+                    auto &destination = imported[spin][0][0][omega];
+                    const auto source_spin = result.blocks.find(spin);
+                    if (source_spin == result.blocks.end()) continue;
+                    const auto source_frequency = source_spin->second.find(n);
+                    if (source_frequency == source_spin->second.end()) continue;
+                    for (const auto &[ij, cells] : source_frequency->second)
+                        for (const auto &[r, block] : cells)
+                        {
+                            // LibRI projection wraps row-major buffers. Detach shared Matz data.
+                            auto copied = block.copy();
+                            copied.swap_to_row_major();
+                            destination[ij].emplace(r, std::move(copied));
+                        }
+                }
+            }
+        });
+
+    sigc_is_f_IJ_R = std::move(imported);
+    sigc_frequency_nodes_ = std::move(positive_nodes);
+    sigc_fermionic_indices_ = std::move(positive_labels);
+    sigc_beta_ha_inv_ = beta;
+    sigc_chemical_potential_ha_ = result.chemical_potential_ha;
+    is_thermal_sigc_ = true;
+    is_rspace_built_ = true;
+    reset_kspace();
+    global::lib_printf_root(
+        "Imported Sigma on %zu independent positive fermionic frequencies "
+        "(beta=%.17g Ha^-1, mu=%.17g Ha); bosonic W grid unchanged.\n",
+        sigc_frequency_nodes_.size(), sigc_beta_ha_inv_, sigc_chemical_potential_ha_);
+    if (output_sigc_mat_rf)
+    {
+        collect_sigc_rf_output_shards();
+        write_sigc_rf_output_files();
+    }
+}
+
+void G0W0::write_sigc_frequency_grid(const std::string &directory,
+                                     const bool collected_unique_blocks) const
+{
+    if (!is_thermal_sigc_) return;
+    const auto filename = path_as_directory(directory) + "Sigc_fermionic_grid.dat";
+    int file_ok = 1;
+    if (comm_h.is_root())
+    {
+        std::ofstream output(filename);
+        output << "# Independent positive fermionic Sigma grid; not the bosonic W grid\n"
+               << "# SigcRF storage: "
+               << (collected_unique_blocks ? "collected_unique_blocks true"
+                                           : "not exported by this output path")
+               << '\n'
+               << std::setprecision(17) << "# beta_ha_inv " << sigc_beta_ha_inv_ << '\n'
+               << "# chemical_potential_ha " << sigc_chemical_potential_ha_ << '\n'
+               << "# ifreq fermionic_n omega_ha\n";
+        for (std::size_t i = 0; i < sigc_frequency_nodes_.size(); ++i)
+            output << i << ' ' << sigc_fermionic_indices_[i] << ' ' << sigc_frequency_nodes_[i]
+                   << '\n';
+        output.close();
+        file_ok = output.good();
+    }
+    comm_h.bcast(&file_ok, 1, 0);
+    if (!file_ok)
+        throw LIBRPA_RUNTIME_ERROR("failed to write thermal Sigma grid file: " + filename);
+}
+
+void G0W0::read_thermal_sigc(const std::string &input_dir)
+{
+    ThermalSigcGridMetadata metadata;
+    std::string metadata_error;
+    try
+    {
+        metadata = read_thermal_sigc_grid_metadata(input_dir);
+    }
+    catch (const std::exception &error)
+    {
+        metadata_error = error.what();
+    }
+    int metadata_invalid = !metadata_error.empty();
+    MPI_Allreduce(MPI_IN_PLACE, &metadata_invalid, 1, MPI_INT, MPI_MAX, comm_h.comm);
+    if (metadata_invalid)
+        throw LIBRPA_RUNTIME_ERROR(
+            "invalid thermal Sigma restart metadata: " +
+            (metadata_error.empty() ? "invalid on another rank" : metadata_error));
+
+    bool indexed = false;
+    int nprocs_old = discover_sigc_rf_nprocs_old(input_dir, indexed);
+    if (nprocs_old == 0)
+        throw LIBRPA_RUNTIME_ERROR("no SigC checkpoint files found in: " +
+                                   path_as_directory(input_dir));
+    const int n_spinor = mf.get_n_spinor();
+    std::uint64_t run_id_old = 0;
+    if (indexed)
+    {
+        const int nprocs_named = nprocs_old;
+        int header_ok = 0;
+        std::string header_error;
+        int info[2] = {0, 0};
+        std::uint64_t run_id = 0;
+        if (comm_h.is_root())
+        {
+            const auto fn0 =
+                make_sigc_rf_filenames(input_dir, 0, 0, 0, n_spinor, 0, 0).front();
+            try
+            {
+                if (!file_exists(fn0))
+                    throw LIBRPA_RUNTIME_ERROR("missing SigC checkpoint file: " + fn0);
+                std::ifstream ifs0(fn0, std::ios::binary);
+                if (!ifs0) throw LIBRPA_RUNTIME_ERROR("cannot open SigC checkpoint file: " + fn0);
+                const auto header0 = read_rspace_header(ifs0, fn0);
+                if (header0.kind != RspaceKind::SigcRF || header0.myid != 0)
+                    throw LIBRPA_RUNTIME_ERROR("unexpected header of SigC checkpoint file: " + fn0);
+                if (header0.nprocs > nprocs_named)
+                    throw LIBRPA_RUNTIME_ERROR(
+                        "SigC checkpoint was written by " + std::to_string(header0.nprocs) +
+                        " ranks, but the directory has files of only " +
+                        std::to_string(nprocs_named) + " ranks: " + path_as_directory(input_dir));
+                info[0] = header0.nprocs;
+                run_id = header0.run_id;
+                header_ok = 1;
+            }
+            catch (const std::exception &e)
+            {
+                header_error = e.what();
+            }
+        }
+        info[1] = header_ok;
+        MPI_Bcast(info, 2, MPI_INT, 0, comm_h.comm);
+        MPI_Bcast(&run_id, 1, MPI_UINT64_T, 0, comm_h.comm);
+        if (!info[1])
+        {
+            if (comm_h.is_root()) global::ofs_myid << header_error << std::endl;
+            throw LIBRPA_RUNTIME_ERROR("invalid SigC checkpoint header: " +
+                                       (comm_h.is_root() ? header_error : std::string("see rank 0")));
+        }
+        nprocs_old = info[0];
+        run_id_old = run_id;
+    }
+    if (!metadata.collected_unique_blocks && nprocs_old != 1)
+        throw LIBRPA_RUNTIME_ERROR(
+            "legacy thermal SigcRF checkpoint lacks collected ownership metadata and was "
+            "written by more than one MPI rank");
+
+    const auto myid_old_range =
+        sigc_rf_file_range_for_rank(nprocs_old, comm_h.nprocs, comm_h.myid);
+    int missing_file_local = 0;
+    std::string missing_file;
+    for (int ispin = 0; ispin != mf.get_n_spins(); ++ispin)
+        for (int ispinor_bra = 0; ispinor_bra != n_spinor; ++ispinor_bra)
+            for (int ispinor_ket = 0; ispinor_ket != n_spinor; ++ispinor_ket)
+                for (std::size_t iomega = 0; iomega != metadata.fermionic_indices.size(); ++iomega)
+                    for (int myid_old = myid_old_range.first; myid_old != myid_old_range.second;
+                         ++myid_old)
+                    {
+                        bool found = false;
+                        const auto filename =
+                            find_sigc_rf_file(input_dir, ispin, ispinor_bra, ispinor_ket, n_spinor,
+                                              as_int(iomega), myid_old, indexed, &found);
+                        if (!found)
+                        {
+                            missing_file_local = 1;
+                            if (missing_file.empty()) missing_file = filename;
+                        }
+                    }
+    int missing_file_any = 0;
+    comm_h.allreduce(&missing_file_local, &missing_file_any, 1, MPI_MAX);
+    if (missing_file_any)
+    {
+        if (missing_file_local)
+            global::ofs_myid << "Missing thermal SigC checkpoint file: " << missing_file
+                             << std::endl;
+        throw LIBRPA_RUNTIME_ERROR("missing thermal SigC checkpoint file(s) in: " +
+                                   path_as_directory(input_dir));
+    }
+
+    ThermalSigcRspace result{
+        ThermalFrequencyGrid(metadata.beta_ha_inv, metadata.fermionic_indices, true),
+        {},
+        metadata.chemical_potential_ha};
+    for (int ispin = 0; ispin != mf.get_n_spins(); ++ispin)
+        for (int ispinor_bra = 0; ispinor_bra != n_spinor; ++ispinor_bra)
+            for (int ispinor_ket = 0; ispinor_ket != n_spinor; ++ispinor_ket)
+                for (std::size_t iomega = 0; iomega != metadata.fermionic_indices.size(); ++iomega)
+                    for (int myid_old = myid_old_range.first; myid_old != myid_old_range.second;
+                         ++myid_old)
+                    {
+                        const auto filename =
+                            find_sigc_rf_file(input_dir, ispin, ispinor_bra, ispinor_ket, n_spinor,
+                                              as_int(iomega), myid_old, indexed, nullptr);
+                        std::ifstream input(filename, std::ios::binary);
+                        if (!input)
+                            throw LIBRPA_RUNTIME_ERROR(
+                                "cannot open thermal SigC checkpoint file: " + filename);
+
+                        const int fermionic_n = metadata.fermionic_indices[iomega];
+                        if (indexed)
+                        {
+                            const double omega = result.fermionic_grid.get_frequencies_ha().at(iomega);
+                            read_indexed_sigc(
+                                input, filename, atbasis_wfc, pbc, omega, nprocs_old,
+                                myid_old, run_id_old, result.blocks[ispin][fermionic_n]);
+                            continue;
+                        }
+                        size_t n_blocks = 0;
+                        read_exact(input, &n_blocks, sizeof(n_blocks), filename);
+                        for (size_t iblock = 0; iblock != n_blocks; ++iblock)
+                        {
+                            size_t dims[5];
+                            read_exact(input, dims, sizeof(dims), filename);
+                            if (dims[0] >= pbc.Rlist.size())
+                                throw LIBRPA_RUNTIME_ERROR(
+                                    "thermal SigC checkpoint R index is out of range: " + filename);
+                            if (dims[1] >= atbasis_wfc.n_atoms || dims[2] >= atbasis_wfc.n_atoms)
+                                throw LIBRPA_RUNTIME_ERROR(
+                                    "thermal SigC checkpoint atom index is out of range: " +
+                                    filename);
+
+                            const int I = as_int(dims[1]);
+                            const int J = as_int(dims[2]);
+                            const auto n_I = atbasis_wfc.get_atom_nb(I);
+                            const auto n_J = atbasis_wfc.get_atom_nb(J);
+                            if (dims[3] != n_I || dims[4] != n_J)
+                                throw LIBRPA_RUNTIME_ERROR(
+                                    "thermal SigC checkpoint block size mismatch: " + filename);
+
+                            Matz sigc(as_int(n_I), as_int(n_J), MAJOR::ROW);
+                            read_exact(input, sigc.ptr(),
+                                       static_cast<std::streamsize>(n_I * n_J * sizeof(cplxdb)),
+                                       filename);
+                            const auto inserted = result.blocks[ispin][fermionic_n][{I, J}].emplace(
+                                pbc.Rlist[dims[0]], std::move(sigc));
+                            if (!inserted.second)
+                                throw LIBRPA_RUNTIME_ERROR(
+                                    "duplicate thermal SigC block in checkpoint: " + filename);
+                        }
+                    }
+
+    set_thermal_sigc(std::move(result));
+    global::lib_printf_root(
+        "Finished reading thermal real-space imaginary-frequency NAO sigma_c matrices from %s\n",
+        path_as_directory(input_dir).c_str());
+}
+
 void G0W0::read_sigc(const std::string &input_dir)
 {
+    const int local_has_thermal_grid =
+        file_exists(path_as_directory(input_dir) + "Sigc_fermionic_grid.dat") ? 1 : 0;
+    int has_thermal_grid = 0;
+    MPI_Allreduce(&local_has_thermal_grid, &has_thermal_grid, 1, MPI_INT, MPI_MAX, comm_h.comm);
+    if (has_thermal_grid)
+    {
+        read_thermal_sigc(input_dir);
+        return;
+    }
+    if (is_thermal_sigc_ || mf.get_fermi_dirac_reference().enabled ||
+        tfg.get_finite_beta_ha_inv() > 0.0)
+        throw LIBRPA_RUNTIME_ERROR(
+            "thermal Sigma restart requires Sigc_fermionic_grid.dat and collected SigcRF files");
+
     reset_rspace();
     reset_kspace();
 
@@ -849,7 +1434,7 @@ void G0W0::read_sigc(const std::string &input_dir)
         {
             for (int ispinor_ket = 0; ispinor_ket != n_spinor; ++ispinor_ket)
             {
-                for (size_t iomega = 0; iomega != tfg.get_n_grids(); ++iomega)
+                for (size_t iomega = 0; iomega != get_sigc_frequency_nodes().size(); ++iomega)
                 {
                     for (int myid_old = myid_old_begin; myid_old != myid_old_end; ++myid_old)
                     {
@@ -887,7 +1472,7 @@ void G0W0::read_sigc(const std::string &input_dir)
             {
                 for (int ispinor_ket = 0; ispinor_ket != n_spinor; ++ispinor_ket)
                 {
-                    for (size_t iomega = 0; iomega != tfg.get_n_grids(); ++iomega)
+                    for (size_t iomega = 0; iomega != get_sigc_frequency_nodes().size(); ++iomega)
                     {
                         for (int myid_old = myid_old_begin; myid_old != myid_old_end; ++myid_old)
                         {
@@ -898,7 +1483,7 @@ void G0W0::read_sigc(const std::string &input_dir)
                             if (!ifs_sigmac_r)
                                 throw LIBRPA_RUNTIME_ERROR("cannot open SigC checkpoint file: " + fn);
 
-                            const auto omega = tfg.get_freq_nodes()[iomega];
+                            const auto omega = get_sigc_frequency_nodes()[iomega];
                             if (indexed)
                             {
                                 read_indexed_sigc(
@@ -996,7 +1581,7 @@ void G0W0::collect_sigc_rf_output_shards()
         {
             for (int ispinor_ket = 0; ispinor_ket != n_spinor; ++ispinor_ket)
             {
-                for (const auto omega : tfg.get_freq_nodes())
+                for (const auto omega : get_sigc_frequency_nodes())
                 {
                     auto &sigc_IJ_R = sigc_is_f_IJ_R[ispin][ispinor_bra][ispinor_ket][omega];
                     std::map<int, std::map<std::pair<int, std::array<int, 3>>, Tensor<cplxdb>>>
@@ -1038,6 +1623,7 @@ void G0W0::collect_sigc_rf_output_shards()
 
 void G0W0::write_sigc_rf_output_files() const
 {
+    write_sigc_frequency_grid(output_dir, true);
     const int n_spinor = mf.get_n_spinor();
     // One identifier for all files of this output, shared by every channel and frequency,
     // so that a restart can reject files left over from another run.
@@ -1052,13 +1638,13 @@ void G0W0::write_sigc_rf_output_files() const
         {
             for (int ispinor_ket = 0; ispinor_ket != n_spinor; ++ispinor_ket)
             {
-                for (std::size_t iomega = 0; iomega != tfg.get_n_grids(); ++iomega)
+                for (std::size_t iomega = 0; iomega != get_sigc_frequency_nodes().size(); ++iomega)
                 {
                     const auto fn =
                         make_sigc_rf_filenames(output_dir, ispin, ispinor_bra, ispinor_ket,
                                                n_spinor, as_int(iomega), comm_h.myid)
                             .front();
-                    const auto omega = tfg.get_freq_nodes()[iomega];
+                    const auto omega = get_sigc_frequency_nodes()[iomega];
                     const auto &sigc_IJ_R =
                         sigc_is_f_IJ_R.at(ispin).at(ispinor_bra).at(ispinor_ket).at(omega);
                     file_info.omega = omega;
@@ -1078,6 +1664,7 @@ void G0W0::write_sigc_matrices_KS_binary(const std::string &output_dir,
 {
     const int istate_end =
         istate_output_mat_end < 0 ? desc_sigc_is_ik_f_KS.m() : istate_output_mat_end;
+    write_sigc_frequency_grid(output_dir, output_sigc_mat_rf);
     char fn[100];
     for (const auto &ispin_sigc: sigc_is_ik_f_KS)
     {
@@ -1087,7 +1674,7 @@ void G0W0::write_sigc_matrices_KS_binary(const std::string &output_dir,
             const auto &ik = ik_sigc.first;
             for (const auto &freq_sigc: ik_sigc.second)
             {
-                const auto ifreq = tfg.get_freq_index(freq_sigc.first);
+                const auto ifreq = get_sigc_frequency_index(freq_sigc.first);
                 std::snprintf(fn, sizeof(fn), "Sigc_fk_mn_%s_ispin_%d_ik_%d_ifreq_%d.bin",
                               source.c_str(), ispin, ik, ifreq);
                 write_matrix_binary_parallel(
@@ -1193,7 +1780,7 @@ static void build_gf_libri_kserial(
         ? atbasis_wfc.build_species_basis_layouts(symmetry_context.atom_to_type)
         : std::vector<SpeciesBasisLayout>{};
     const bool can_try_symmetry_kstar_restore =
-        use_symmetry_context && !wfc_layouts.empty();
+        use_symmetry_context && !wfc_layouts.empty() && !tetrahedron_source_g_requested();
     const auto full_grid_kstar_representatives =
         can_try_symmetry_kstar_restore
             ? build_symmetry_full_grid_kstar_representative_indices(
@@ -1492,6 +2079,332 @@ static void prepare_dense_wc_libri(
 }
 #endif
 
+ThermalSigcRspace G0W0::build_thermal_spacetime(
+    const AtomicBasis &atbasis_abf, const Cs_LRI &lri_cs,
+    std::map<double, std::map<Vector3_Order<double>, Matz>> wc_freq_q, const ArrayDesc &ad_wc,
+    const ThermalGWTransform &transform) const
+{
+#ifndef LIBRPA_USE_LIBRI
+    throw std::runtime_error("thermal spacetime requires LibRI");
+#else
+    const bool use_tetra_unfolded_grid = tetrahedron_full_gw_requested();
+    const auto tetra_grid = use_tetra_unfolded_grid
+                                ? build_tetrahedron_unfolded_grid(
+                                      pbc.period, tetrahedron_unfolded_image_factors())
+                                : TetrahedronUnfoldedGrid{pbc.period, pbc.Rlist};
+    const auto &thermal_rlist = tetra_grid.Rlist;
+    const std::array<int, 3> libri_period =
+        use_tetra_unfolded_grid
+            ? std::array<int, 3>{tetra_grid.period.x, tetra_grid.period.y, tetra_grid.period.z}
+            : pbc.period_array;
+    // Keep all preflight failures collective before entering LibRI/BLACS exchanges.
+    const auto collective_check = [&](const auto &check)
+    {
+        std::string message;
+        try
+        {
+            check();
+        }
+        catch (const std::exception &error)
+        {
+            message = error.what();
+        }
+        int failed = !message.empty();
+        MPI_Allreduce(MPI_IN_PLACE, &failed, 1, MPI_INT, MPI_MAX, comm_h.comm);
+        if (failed)
+            throw std::runtime_error("thermal spacetime: " +
+                                     (message.empty() ? "invalid input on another rank" : message));
+    };
+    collective_check(
+        [&]
+        {
+            const auto &fd = mf.get_fermi_dirac_reference();
+            if (!fd.enabled || !std::isfinite(transform.get_beta_ha_inv() * fd.kbt_ha) ||
+                std::abs(transform.get_beta_ha_inv() * fd.kbt_ha - 1) > 1e-10)
+                throw std::invalid_argument("FD beta mismatch");
+            validate_fermi_dirac_chemical_potential(fd, mf.get_efermi());
+            if (mf.get_n_spinor() != 1 || is_eigvec_k_distributed_)
+                throw std::invalid_argument("reference requires scalar spin and replicated SCF");
+            const auto n_bvk_kpoints = static_cast<std::size_t>(pbc.get_n_cells_bvk());
+            if (pbc.klist.empty() ||
+                pbc.klist.size() != static_cast<std::size_t>(mf.get_n_kpoints()) ||
+                pbc.kfrac_list.size() != static_cast<std::size_t>(mf.get_n_kpoints()))
+                throw std::invalid_argument("reference requires consistent SCF k-point data");
+            if (pbc.klist_full.size() != n_bvk_kpoints ||
+                pbc.kfrac_list_full.size() != n_bvk_kpoints)
+                throw std::invalid_argument(
+                    "reference requires complete SCF k-star metadata");
+            if (pbc.klist.size() < pbc.klist_full.size())
+            {
+                if (!use_symmetry_context || !symmetry_context.available ||
+                    symmetry_context.kstars.size() !=
+                        static_cast<std::size_t>(mf.get_n_kpoints()) ||
+                    symmetry_context.count_kstar_members() != n_bvk_kpoints)
+                    throw std::invalid_argument(
+                        "a symmetry-reduced SCF k grid requires complete k-star symmetry metadata");
+                const auto atom_nw = atbasis_wfc.get_atom_nb_map();
+                const auto wfc_layouts =
+                    atbasis_wfc.has_l_shells()
+                        ? atbasis_wfc.build_species_basis_layouts(symmetry_context.atom_to_type)
+                        : std::vector<SpeciesBasisLayout>{};
+                if (!can_restore_symmetry_kstar_meanfield(
+                        symmetry_context, wfc_layouts, mf, pbc.kfrac_list, atom_nw))
+                    throw std::invalid_argument(
+                        "the thermal Green builder cannot restore this SCF k-star representation");
+            }
+            if (!ad_wc.initialized() || !ad_wc.is_row_consec() || !ad_wc.is_col_consec())
+                throw std::invalid_argument("Wc requires an initialized consecutive descriptor");
+            int relation = MPI_UNEQUAL;
+            MPI_Comm_compare(ad_wc.comm(), comm_h.comm, &relation);
+            if ((relation != MPI_IDENT && relation != MPI_CONGRUENT) ||
+                ad_wc.m() != atbasis_abf.nb_total || ad_wc.n() != atbasis_abf.nb_total ||
+                atbasis_abf.n_atoms != atbasis_wfc.n_atoms ||
+                atbasis_wfc.nb_total != mf.get_n_aos())
+                throw std::invalid_argument("Wc descriptor/basis mismatch");
+            for (double threshold : {libri_threshold_C, libri_threshold_Wc, libri_threshold_G})
+                if (!std::isfinite(threshold) || threshold < 0)
+                    throw std::invalid_argument("invalid LibRI threshold");
+            if (wc_freq_q.empty()) throw std::invalid_argument("Wc frequency map is empty");
+            for (const auto &[freq, qmap] : wc_freq_q)
+                for (const auto &[q, block] : qmap)
+                    if (block.nr() != ad_wc.m_loc() || block.nc() != ad_wc.n_loc())
+                        throw std::invalid_argument("local Wc shape differs from descriptor");
+            for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+            {
+                const auto &energies = mf.get_eigenvals().at(spin);
+                if (energies.nr != mf.get_n_kpoints() || energies.nc != mf.get_n_bands() ||
+                    energies.size != std::size_t(energies.nr) * energies.nc || !energies.c)
+                    throw std::invalid_argument("invalid SCF energy storage");
+                for (int k = 0; k < mf.get_n_kpoints(); ++k)
+                {
+                    const auto &wfc = mf.get_eigenvectors().at(spin).at(0).at(k);
+                    if (wfc.nr != mf.get_n_bands() || wfc.nc != mf.get_n_aos() ||
+                        std::size_t(wfc.size) != std::size_t(wfc.nr) * wfc.nc || !wfc.c)
+                        throw std::invalid_argument("invalid replicated SCF storage");
+                    for (int i = 0; i < wfc.size; ++i)
+                        if (!std::isfinite(wfc.c[i].real()) || !std::isfinite(wfc.c[i].imag()))
+                            throw std::invalid_argument("nonfinite SCF eigenvector");
+                    for (int band = 0; band < mf.get_n_bands(); ++band)
+                        if (!std::isfinite(mf.get_eigenvals().at(spin)(k, band)))
+                            throw std::invalid_argument("nonfinite SCF energy");
+                }
+            }
+            for (const auto &[i, jrmap] : lri_cs.data_libri)
+                for (const auto &[jr, c] : jrmap)
+                {
+                    if (i < 0 || jr.first < 0 || i >= atbasis_wfc.n_atoms ||
+                        jr.first >= atbasis_wfc.n_atoms || c.shape.size() != 3 ||
+                        c.shape[0] != atbasis_abf.get_atom_nb(i) ||
+                        c.shape[1] != atbasis_wfc.get_atom_nb(i) ||
+                        c.shape[2] != atbasis_wfc.get_atom_nb(jr.first) || !c.data ||
+                        c.data->size() != c.get_shape_all())
+                        throw std::invalid_argument("invalid LRI coefficient shape");
+                    for (std::size_t n = 0; n < c.get_shape_all(); ++n)
+                        if (!std::isfinite(c.ptr()[n]))
+                            throw std::invalid_argument("nonfinite LRI coefficient");
+                }
+        });
+
+    const auto n_full_blocks = atbasis_wfc.n_atoms * atbasis_wfc.n_atoms * pbc.Rlist.size();
+    const auto n_tetrahedron_blocks =
+        atbasis_wfc.n_atoms * atbasis_wfc.n_atoms * thermal_rlist.size();
+    bool use_rspace_symmetry = false;
+    std::map<std::pair<int, int>, std::set<std::array<int, 3>>> irreducible_sector;
+    collective_check(
+        [&]
+        {
+            if (!use_symmetry_context || use_tetra_unfolded_grid) return;
+            if (!symmetry_context.available || !atbasis_wfc.has_l_shells() ||
+                symmetry_context.rspace_operations.empty() ||
+                symmetry_context.rsh_rotations.empty() ||
+                !symmetry_species_layouts_match_atom_counts(
+                    atbasis_wfc.build_species_basis_layouts(symmetry_context.atom_to_type),
+                    symmetry_context.atom_to_type, atbasis_wfc.get_atom_nb_map()))
+                throw std::invalid_argument(
+                    "self-energy symmetry requires complete AO rotation metadata");
+            const bool reduces = symmetry_context.count_irreducible_blocks() < n_full_blocks;
+            use_rspace_symmetry = should_use_sigc_rspace_symmetry(
+                reduces, rspace_symmetry_has_complete_band_space(mf, -1),
+                std::getenv("LIBRPA_DISABLE_SIGC_RSPACE_SYMMETRY_DIAG"),
+                std::getenv("LIBRPA_STRICT2D_QMEMBER_DIAG"));
+            if (!use_rspace_symmetry) return;
+            irreducible_sector = convert_symmetry_irreducible_sector_to_libri_gw(
+                symmetry_context.irreducible_sector, pbc.period_array);
+            // Check the complete restore partition before LibRI communication: a
+            // missing or duplicated member must not silently drop or double a block.
+            std::set<std::pair<atpair_t, Vector3_Order<int>>> full_blocks;
+            const auto layouts =
+                atbasis_wfc.build_species_basis_layouts(symmetry_context.atom_to_type);
+            for (const auto &[ij, cells] : irreducible_sector)
+                for (const auto &r : cells)
+                {
+                    const auto &members =
+                        symmetry_context.rspace_sector_stars.at({ij.first, ij.second})
+                            .at({r[0], r[1], r[2]});
+                    for (const auto &member : members)
+                    {
+                        const auto pair = member.full_atom_pair;
+                        if (pair.first >= atbasis_wfc.n_atoms ||
+                            pair.second >= atbasis_wfc.n_atoms ||
+                            pbc.get_R_index(member.full_R) < 0 || member.isym < 0 ||
+                            std::size_t(member.isym) >= symmetry_context.rspace_operations.size() ||
+                            !full_blocks.emplace(pair, member.full_R).second)
+                            throw std::invalid_argument(
+                                "invalid self-energy symmetry restore partition");
+                        for (const auto atom : {ij.first, ij.second})
+                            (void)symmetry_context.get_rotation_matrix(
+                                layouts, symmetry_context.atom_to_type.at(atom), member.isym);
+                    }
+                }
+            if (full_blocks.size() != n_full_blocks)
+                throw std::invalid_argument("incomplete self-energy symmetry restore partition");
+        });
+    int symmetry_min = use_rspace_symmetry, symmetry_max = use_rspace_symmetry;
+    MPI_Allreduce(MPI_IN_PLACE, &symmetry_min, 1, MPI_INT, MPI_MIN, comm_h.comm);
+    MPI_Allreduce(MPI_IN_PLACE, &symmetry_max, 1, MPI_INT, MPI_MAX, comm_h.comm);
+    if (symmetry_min != symmetry_max)
+        throw std::invalid_argument(
+            "thermal self-energy symmetry selection differs between MPI ranks");
+    if (comm_h.is_root())
+        global::lib_printf(
+            "Thermal Sigma real-space symmetry: %s, requested blocks=%zu full blocks=%zu; "
+            "k-star G reconstruction requested: %s; full q metadata retained\n",
+            use_rspace_symmetry ? "on" : "off",
+            use_rspace_symmetry ? symmetry_context.count_irreducible_blocks() : n_full_blocks,
+            n_full_blocks, use_symmetry_context ? "on" : "off");
+    if (use_tetra_unfolded_grid && comm_h.is_root())
+        global::lib_printf(
+            "Finite-temperature tetrahedron Sigma: expanded real-space period = (%d,%d,%d), "
+            "contraction blocks = %zu, final folding period = (%d,%d,%d)\n",
+            tetra_grid.period.x, tetra_grid.period.y, tetra_grid.period.z, n_tetrahedron_blocks,
+            pbc.period.x, pbc.period.y, pbc.period.z);
+
+    const auto distribution =
+        get_balanced_ap_distribution_for_consec_descriptor(atbasis_abf, atbasis_abf, ad_wc);
+    const auto major = wc_freq_q.begin()->second.begin()->second.major();
+    IndexScheduler sched_wc;
+    sched_wc.init(distribution, atbasis_abf, atbasis_abf, ad_wc, major == MAJOR::ROW);
+    using TensorMap =
+        std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>>;
+    RI::GW<int, int, 3, cplxdb> gw_libri;
+    std::map<int, std::array<double, 3>> atoms_pos;
+    for (int i = 0; i < atbasis_wfc.n_atoms; ++i) atoms_pos[i] = {0, 0, 0};
+    gw_libri.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, libri_period);
+    gw_libri.set_symmetry(false, {});
+    if (use_rspace_symmetry)
+        gw_libri.lri.filter_atom =
+            std::make_shared<LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, cplxdb>>(
+                gw_libri.lri.period, irreducible_sector);
+    TensorMap cs;
+    for (const auto &[i, jrmap] : lri_cs.data_libri)
+        for (const auto &[jr, c] : jrmap) cs[i][jr] = RI::Global_Func::convert<cplxdb>(c);
+    gw_libri.set_Cs(cs, libri_threshold_C);
+    const auto pairs = generate_atom_pair_from_nat(atbasis_wfc.n_atoms, true);
+    const auto ijrs = dispatch_vector_prod(pairs, thermal_rlist, comm_h.myid, comm_h.nprocs, true,
+                                           false);
+    const auto f = transform.copy_fermionic_time_to_frequency();
+    const auto &labels = transform.get_fermionic_indices();
+    ThermalSigcRspace result{
+        transform.get_fermionic_grid(), {}, mf.get_fermi_dirac_reference().chemical_potential_ha};
+    thermal_Wc_freq_q_to_tau_R_stream(
+        comm_h, wc_freq_q, pbc, transform, thermal_rlist,
+        [&](const std::size_t itau, const double tau, std::map<Vector3_Order<int>, Matz> &&wc_tau_r)
+        {
+            const double start_time = MPI_Wtime();
+            TensorMap ws;
+            for (auto &[r, mat] : wc_tau_r)
+            {
+                auto blocks = get_ap_map_from_blacs_dist_scheduler(mat, sched_wc, atbasis_abf,
+                                                                   atbasis_abf, ad_wc);
+                for (auto &[ij, block] : blocks)
+                {
+                    if (block.is_col_major()) block.swap_to_row_major();
+                    ws[as_int(ij.first)][{as_int(ij.second), {r.x, r.y, r.z}}] = RI::Tensor<cplxdb>(
+                        {atbasis_abf.get_atom_nb(ij.first), atbasis_abf.get_atom_nb(ij.second)},
+                        block.sptr());
+                }
+            }
+            gw_libri.set_Ws(ws, libri_threshold_Wc);
+            const double w_ready_time = MPI_Wtime();
+            for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+            {
+                const double g_start_time = MPI_Wtime();
+                std::map<double, TensorMap> gs;
+                collective_check(
+                    [&]
+                    {
+                        build_gf_libri_kserial(mf, atbasis_wfc, spin, 0, 0, pbc, symmetry_context,
+                                               this->use_symmetry_context, pbc.kfrac_list, {tau},
+                                               ijrs, gs);
+                    });
+                gw_libri.set_Gs(gs.at(tau), libri_threshold_G);
+                const double g_ready_time = MPI_Wtime();
+                gw_libri.cal_Sigmas();
+                const double contracted_time = MPI_Wtime();
+                if (use_rspace_symmetry)
+                    collective_check(
+                        [&]
+                        {
+                            gw_libri.Sigmas = restore_symmetry_ao_rspace_tensor_map_gw(
+                                gw_libri.Sigmas, symmetry_context,
+                                symmetry_context.rspace_sector_stars, atbasis_wfc);
+                        });
+                if (use_tetra_unfolded_grid)
+                    collective_check(
+                        [&]
+                        {
+                            gw_libri.Sigmas =
+                                fold_tetrahedron_sigc_R(gw_libri.Sigmas, pbc.period);
+                        });
+                const double restored_time = MPI_Wtime();
+                gw_libri.free_Gs();
+                // G_lib already contains the GW sign. F contains the full integral weight.
+                collective_check(
+                    [&]
+                    {
+                        for (const auto &[i, jrmap] : gw_libri.Sigmas)
+                            for (const auto &[jr, sigma] : jrmap)
+                            {
+                                const int j = jr.first;
+                                const Vector3_Order<int> r{jr.second[0], jr.second[1],
+                                                           jr.second[2]};
+                                const auto ni = atbasis_wfc.get_atom_nb(i),
+                                           nj = atbasis_wfc.get_atom_nb(j);
+                                for (std::size_t n = 0; n < labels.size(); ++n)
+                                {
+                                    auto &rmap = result.blocks[spin][labels[n]][{i, j}];
+                                    auto entry = rmap.find(r);
+                                    if (entry == rmap.end())
+                                        entry = rmap.emplace(r, Matz(ni, nj, MAJOR::ROW)).first;
+                                    auto &out = entry->second;
+                                    for (std::size_t a = 0; a < ni; ++a)
+                                        for (std::size_t b = 0; b < nj; ++b)
+                                        {
+                                            out(a, b) += f(n, itau) * sigma(a, b);
+                                            if (!std::isfinite(out(a, b).real()) ||
+                                                !std::isfinite(out(a, b).imag()))
+                                                throw std::overflow_error(
+                                                    "nonfinite thermal Sigma");
+                                        }
+                                }
+                            }
+                    });
+                if (comm_h.is_root())
+                    global::lib_printf(
+                        "Thermal Sigma tau %zu/%zu spin %d: W setup %.6fs G setup %.6fs "
+                        "LibRI contraction %.6fs symmetry restore %.6fs frequency accumulation "
+                        "%.6fs\n",
+                        itau + 1, transform.get_times().size(), spin, w_ready_time - start_time,
+                        g_ready_time - g_start_time, contracted_time - g_ready_time,
+                        restored_time - contracted_time, MPI_Wtime() - restored_time);
+                gw_libri.Sigmas.clear();
+            }
+            gw_libri.free_Ws();
+        });
+    return result;
+#endif
+}
+
 void G0W0::build_spacetime(
     const LibrpaParallelRouting parallel_routing,
     const AtomicBasis& atbasis_abf,
@@ -1523,6 +2436,11 @@ void G0W0::build_spacetime(
         lib_printf_root("Parsed time-frequency object do not have time grids, exiting\n");
         comm_h.barrier();
         throw LIBRPA_RUNTIME_ERROR("input TFGrids object has no time grids");
+    }
+    if (is_thermal_sigc_)
+    {
+        reset_rspace();
+        reset_kspace();
     }
     comm_h.barrier();
 
@@ -2430,6 +3348,9 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
     assert(blacs_ctxt_h.comm() == this->comm_h.comm);
     assert(this->is_rspace_built_);
 
+    if (output_sigc_ks_mat_kf || output_sigc_ks_kf || output_sigc_mat_kf)
+        write_sigc_frequency_grid(output_dir, output_sigc_mat_rf);
+
     if (this->is_kspace_built_)
     {
         global::lib_printf(LIBRPA_VERBOSE_WARN, "Warning: reset Sigmac_c k-space matrices\n");
@@ -2571,7 +3492,7 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                 {
                     const auto sigc_orig =
                         find_nested_int_map_3(sigc_redist_source, isp, ispn_bra, ispn_ket);
-                    for (const auto& freq: this->tfg.get_freq_nodes())
+                    for (const auto &freq : this->get_sigc_frequency_nodes())
                     {
                         std::map<int, std::map<std::pair<int, std::array<int, 3>>, Tensor<cplxdb>>> sigc_I_JR_local;
                         if (sigc_orig != nullptr)
@@ -2696,7 +3617,7 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                     auto temp_nband_nao_opt = init_local_mat<complex<double>>(desc_nband_nao_opt, MAJOR::COL);
                     std::vector<complex<double>> dummy(1, complex<double>{0.0, 0.0});
                     release_free_mem();
-                    for (const auto& freq: this->tfg.get_freq_nodes())
+                    for (const auto &freq : this->get_sigc_frequency_nodes())
                     {
                         std::map<SigcIJKAtomKey, std::map<SigcIJKKey, Matz>> sigc_I_Jik_mat;
                         global::profiler.start("g0w0_build_sigc_KS_fourier_world");
@@ -2824,10 +3745,10 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                                 collect_sigc_nao_from_ijk(sigc_nao_nao, it_sigc_ik->second);
                             if (this->output_sigc_mat_kf)
                             {
-                                const int ifreq = this->tfg.get_freq_index(freq);
-                                write_sigc_nao_kf_matrix(
-                                    sigc_nao_nao, desc_nao_nao, this->output_dir, source,
-                                    isp, ispn_bra, ispn_ket, n_spinor, ik, ifreq);
+                                const int ifreq = this->get_sigc_frequency_index(freq);
+                                write_sigc_nao_kf_matrix(sigc_nao_nao, desc_nao_nao,
+                                                         this->output_dir, source, isp, ispn_bra,
+                                                         ispn_ket, n_spinor, ik, ifreq);
                             }
                             ScalapackConnector::pgemr2d_f(n_aos, n_aos, sigc_nao_nao.ptr(), 1, 1,
                                                           desc_nao_nao.desc, sigc_nao_nao_opt.ptr(),
@@ -2937,7 +3858,7 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                 {
                     std::map<double, std::map<atom_t, std::map<atom_t, std::map<Vector3_Order<int>, Matz>>>> sigc_isp_local;
                     global::profiler.start("g0w0_build_sigc_KS_find_bvk");
-                    for (const auto& freq: this->tfg.get_freq_nodes())
+                    for (const auto &freq : this->get_sigc_frequency_nodes())
                     {
                         const auto &sigc_IJ_R =
                             sigc_rotation_source->at(isp).at(ispn_bra).at(ispn_ket).at(freq);
@@ -2979,8 +3900,9 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
 
                     global::profiler.start("g0w0_build_sigc_KS_rotate_kserial");
                     desc_nband_nband_fb.init(n_bands, n_bands, n_bands, n_bands, 0, 0);
-                    auto sigc_nband_nband_fb = init_local_mat<complex<double>>(desc_nband_nband_fb, MAJOR::COL);
-                    for (const auto& freq: this->tfg.get_freq_nodes())
+                    auto sigc_nband_nband_fb =
+                        init_local_mat<complex<double>>(desc_nband_nband_fb, MAJOR::COL);
+                    for (const auto &freq : this->get_sigc_frequency_nodes())
                     {
                         // Perform Fourier transform and rotate
                         for (size_t ik = 0; ik < kfrac_target.size(); ik++)
@@ -3002,10 +3924,10 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                                 fourier, sigc_isp_local.at(freq));
                             if (this->output_sigc_mat_kf)
                             {
-                                const int ifreq = this->tfg.get_freq_index(freq);
-                                write_sigc_nao_kf_matrix(
-                                    sigc_nao_nao, desc_nao_nao, this->output_dir, source,
-                                    isp, ispn_bra, ispn_ket, n_spinor, ik, ifreq);
+                                const int ifreq = this->get_sigc_frequency_index(freq);
+                                write_sigc_nao_kf_matrix(sigc_nao_nao, desc_nao_nao,
+                                                         this->output_dir, source, isp, ispn_bra,
+                                                         ispn_ket, n_spinor, ik, ifreq);
                             }
                             if (use_root_dense_projection)
                             {

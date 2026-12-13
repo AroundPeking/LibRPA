@@ -1,3 +1,4 @@
+#include "../bz_sampling_utils.h"
 #include "read_data.h"
 #include "reader_context.h"
 #include "../../src/api/instance_manager.h"
@@ -263,6 +264,7 @@ void read_scf_occ_eigenvalues(const string &file_path, MeanField &mf, bool use_s
                               const std::vector<int> &source_ik_for_target,
                               const int source_n_kpoints_expected)
 {
+    const auto fd_reference = mf.get_fermi_dirac_reference();
     ifstream infile;
     infile.open(file_path);
     if (!infile.good())
@@ -374,6 +376,22 @@ void read_scf_occ_eigenvalues(const string &file_path, MeanField &mf, bool use_s
             }
         }
     }
+    if (fd_reference.enabled)
+    {
+        mf.get_efermi() = fd_reference.chemical_potential_ha;
+        mf.set_fermi_dirac_reference(fd_reference);
+        for (int is = 0; is != n_spins; ++is)
+        {
+            for (int ik = 0; ik != n_kpoints_target; ++ik)
+            {
+                for (int ib = 0; ib != n_states; ++ib)
+                {
+                    wskb[is](ik, ib) = normalized_fermi_dirac_band_weight(
+                        eskb[is](ik, ib), fd_reference, n_kpoints_target);
+                }
+            }
+        }
+    }
 }
 
 void read_bz_sampling(ReaderContext &ctx, const std::string &file_path)
@@ -430,6 +448,7 @@ void read_bz_sampling(ReaderContext &ctx, const std::string &file_path)
                                        " != " + std::to_string(ctx.state.n_kpoints));
         }
 
+        std::vector<std::array<double, 3>> kfracs(static_cast<std::size_t>(n_kpoints_scf));
         kvecs.resize(static_cast<std::size_t>(3) * n_kpoints_scf);
         kweights.resize(n_kpoints_scf);
         map_q_ks.assign(n_kpoints_scf, -1);
@@ -443,6 +462,7 @@ void read_bz_sampling(ReaderContext &ctx, const std::string &file_path)
             double kfrac_x, kfrac_y, kfrac_z;
             infile >> ik_read >> kweights[i];
             infile >> kfrac_x >> kfrac_y >> kfrac_z;
+            kfracs[static_cast<std::size_t>(i)] = {kfrac_x, kfrac_y, kfrac_z};
             infile >> kvecs[3 * i] >> kvecs[3 * i + 1] >> kvecs[3 * i + 2];
             infile >> ik_ibz >> ik_rep;
             if (!infile.good())
@@ -488,6 +508,24 @@ void read_bz_sampling(ReaderContext &ctx, const std::string &file_path)
             }
             weight_sum += kweights[i];
         }
+        const auto pds = librpa_int::api::get_dataset_instance(ctx.h);
+        const auto &G = pds->pbc.G;
+        const std::array<double, 9> reciprocal_cartesian{
+            TWO_PI * G.e11, TWO_PI * G.e12, TWO_PI * G.e13,
+            TWO_PI * G.e21, TWO_PI * G.e22, TWO_PI * G.e23,
+            TWO_PI * G.e31, TWO_PI * G.e32, TWO_PI * G.e33,
+        };
+        const auto canonical_kvectors = driver::canonical_bz_kvectors_from_fractional(
+            kfracs, kvecs, reciprocal_cartesian, kSymmetryKpointMatchTol);
+        kvecs = canonical_kvectors.kvectors;
+        if (canonical_kvectors.maximum_reported_difference > 1.0e-12)
+        {
+            global::lib_printf_root(
+                "Canonicalized BZ Cartesian k-vectors from fractional coordinates; "
+                "maximum reported discrepancy = %.8e\n",
+                canonical_kvectors.maximum_reported_difference);
+        }
+
         if (std::abs(weight_sum - 1.0) > kBzSamplingWeightSumTol)
         {
             throw LIBRPA_RUNTIME_ERROR("BZ sampling SCF k-point weights do not sum to 1: " +
@@ -1264,6 +1302,7 @@ void read_velocity_aims(ReaderContext &ctx, const MeanField &mf, const string &f
                     n_pairs * sizeof(std::complex<double>));
         infile.close();
 
+        const std::complex<double> minus_i(0.0, -1.0);
         int iline = 0;
         for (int ipol = 0; ipol < n_pol_dir; ipol++)
         {
@@ -1273,8 +1312,14 @@ void read_velocity_aims(ReaderContext &ctx, const MeanField &mf, const string &f
                 {
                     for (int in = im; in < nbands; in++)
                     {
-                        velocity.at(is).at(ik).at(ipol)(in, im) = mommat[iline];
-                        velocity.at(is).at(ik).at(ipol)(im, in) = std::conj(mommat[iline]);
+                        // FHI-aims mommat_ks_kpt_*.dat stores the anti-Hermitian gradient
+                        // matrix <psi_n | nabla | psi_m> (purely imaginary on the diagonal).
+                        // Convert to the Hermitian velocity operator v = -i * nabla so
+                        // diagonal intraband velocities are real and the metallic Drude
+                        // head (+omega_p^2 / omega^2) has the physical positive sign.
+                        const auto v_nm = minus_i * mommat[iline];
+                        velocity.at(is).at(ik).at(ipol)(in, im) = v_nm;
+                        velocity.at(is).at(ik).at(ipol)(im, in) = std::conj(v_nm);
                         iline++;
                     }
                 }

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -131,10 +132,119 @@ void reject_spinor_symmetry_speedup(const Dataset &ds, const char *calculation)
         + " operation table; regenerate the dataset with spin_symmetry metadata");
 }
 
+void validate_external_thermal_time_grid_reference(
+    const Dataset &ds, const ExternalThermalTimeGrid &grid)
+{
+    const auto &reference = ds.mf.get_fermi_dirac_reference();
+    if (!ds.is_scf_eigocc_set || !reference.enabled)
+        throw LIBRPA_RUNTIME_ERROR(
+            "external thermal grid requires SCF eigenvalues and an FD reference");
+    const double beta_kbt = grid.beta_ha_inv * reference.kbt_ha;
+    if (!std::isfinite(grid.beta_ha_inv) || grid.beta_ha_inv <= 0.0 || !std::isfinite(beta_kbt) ||
+        std::abs(beta_kbt - 1.0) > 1e-10)
+        throw LIBRPA_RUNTIME_ERROR("external thermal grid beta differs from the FD reference");
+    if (!std::isfinite(grid.wmax_ha) || grid.wmax_ha <= 0.0 || !std::isfinite(grid.tolerance) ||
+        grid.tolerance <= 0.0 || grid.tolerance >= 1.0)
+        throw LIBRPA_RUNTIME_ERROR(
+            "external thermal grid requires positive wmax and tolerance in (0,1)");
+    if (!grid.frequency_indices.empty() &&
+        (!std::isfinite(grid.rpa_wmax_ha) || grid.rpa_wmax_ha < grid.wmax_ha))
+        throw LIBRPA_RUNTIME_ERROR("external thermal RPA grid requires finite rpa_wmax >= wmax");
+
+    double largest_transition = 0.0;
+    for (const auto &energies : ds.mf.get_eigenvals())
+    {
+        if (energies.size <= 0)
+            throw LIBRPA_RUNTIME_ERROR("external thermal grid requires nonempty SCF energies");
+        double lowest = std::numeric_limits<double>::infinity();
+        double highest = -lowest;
+        for (std::size_t i = 0; i < energies.size; ++i)
+        {
+            if (!std::isfinite(energies.c[i]))
+                throw LIBRPA_RUNTIME_ERROR("external thermal grid found nonfinite SCF energies");
+            lowest = std::min(lowest, energies.c[i]);
+            highest = std::max(highest, energies.c[i]);
+        }
+        largest_transition = std::max(largest_transition, highest - lowest);
+    }
+    if (!std::isfinite(largest_transition) ||
+        largest_transition > grid.wmax_ha + 1e-10 * std::max(1.0, grid.wmax_ha))
+        throw LIBRPA_RUNTIME_ERROR(
+            "external thermal grid wmax does not cover the SCF transition range");
+}
+
+void validate_external_thermal_gw_grid_reference(const Dataset &ds,
+                                                 const ExternalThermalGWGrid &grid)
+{
+    const auto &reference = ds.mf.get_fermi_dirac_reference();
+    if (!ds.is_scf_eigocc_set || !reference.enabled)
+        throw LIBRPA_RUNTIME_ERROR(
+            "external thermal GW grid requires SCF eigenvalues and an FD reference");
+    const double beta_kbt = grid.transform.get_beta_ha_inv() * reference.kbt_ha;
+    if (!std::isfinite(beta_kbt) || std::abs(beta_kbt - 1.0) > 1e-10)
+        throw LIBRPA_RUNTIME_ERROR("external thermal GW grid beta differs from the FD reference");
+    validate_fermi_dirac_chemical_potential(reference, ds.mf.get_efermi());
+    for (const auto &energies : ds.mf.get_eigenvals())
+    {
+        if (energies.size <= 0)
+            throw LIBRPA_RUNTIME_ERROR("external thermal GW grid requires nonempty SCF energies");
+        for (std::size_t i = 0; i < energies.size; ++i)
+        {
+            const double xi = energies.c[i] - reference.chemical_potential_ha;
+            if (!std::isfinite(energies.c[i]) || !std::isfinite(xi))
+                throw LIBRPA_RUNTIME_ERROR("external thermal GW grid found nonfinite SCF energies");
+            if (std::abs(xi) > grid.g_wmax_ha * (1.0 + 64 * std::numeric_limits<double>::epsilon()))
+                throw LIBRPA_RUNTIME_ERROR(
+                    "external thermal GW grid g_wmax does not cover abs(epsilon-mu)");
+        }
+    }
+}
+
 void initialize_ds_tfgrids(Dataset &ds, const LibrpaOptions &opts)
 {
     global::profiler.start("initialize_ds_tfgrids");
+    if (opts.nfreq <= 0)
+        throw LIBRPA_RUNTIME_ERROR("number of frequency points must be positive");
+    if (ds.external_thermal_gw_grid)
+    {
+        if (opts.tfgrids_type != LIBRPA_TFGRID_FD_MATSUBARA)
+            throw LIBRPA_RUNTIME_ERROR("external thermal GW grid requires tfgrids_type = fd_matsubara");
+        validate_external_thermal_gw_grid_reference(ds, *ds.external_thermal_gw_grid);
+    }
+    if (ds.external_thermal_time_grid)
+    {
+        const auto &grid = *ds.external_thermal_time_grid;
+        if (opts.tfgrids_type != LIBRPA_TFGRID_FD_MATSUBARA)
+            throw LIBRPA_RUNTIME_ERROR("external thermal grid requires tfgrids_type = fd_matsubara");
+        if (opts.nfreq != grid.transform.nr || opts.ntau != grid.transform.nc)
+            throw LIBRPA_RUNTIME_ERROR("external thermal grid dimensions differ from nfreq/ntau");
+        validate_external_thermal_time_grid_reference(ds, grid);
+        ds.tfg.reset(opts.nfreq);
+        if (grid.frequency_indices.empty())
+            ds.tfg.set_finite_beta_time_grid(grid.times, grid.beta_ha_inv, grid.transform);
+        else
+            ds.tfg.set_finite_beta_rpa_grid(grid.times, grid.beta_ha_inv, grid.frequency_indices,
+                                          grid.correlation_weights, grid.transform);
+        global::profiler.stop("initialize_ds_tfgrids");
+        return;
+    }
     ds.tfg.reset(opts.nfreq);
+    if (opts.tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA)
+    {
+        if (!ds.mf.get_fermi_dirac_reference().enabled)
+            throw LIBRPA_RUNTIME_ERROR(
+                "fd_matsubara requires an explicit Fermi-Dirac occupation reference");
+        if (opts.ntau <= 0)
+            throw LIBRPA_RUNTIME_ERROR("fd_matsubara requires positive ntau");
+        ds.tfg.generate_finite_beta_matsubara(
+            static_cast<std::size_t>(opts.ntau),
+            1.0 / ds.mf.get_fermi_dirac_reference().kbt_ha);
+        global::profiler.stop("initialize_ds_tfgrids");
+        return;
+    }
+    if (ds.mf.get_fermi_dirac_reference().enabled)
+        throw LIBRPA_RUNTIME_ERROR(
+            "Fermi-Dirac finite-temperature mode requires tfgrids_type = fd_matsubara");
     double emin = opts.tfgrids_freq_min;
     double eintv = opts.tfgrids_freq_interval;
     double emax = opts.tfgrids_freq_max;
@@ -402,6 +512,7 @@ std::unique_ptr<diele_func> make_analytic_headwing(Dataset &ds, const LibrpaOpti
                                                    bool need_wing,
                                                    const HeadwingBandSelection *excluded)
 {
+
     if (ds.velocity_matrix.empty())
     {
         throw LIBRPA_RUNTIME_ERROR("analytic head/wing requested but velocity matrix is not set");
@@ -453,6 +564,16 @@ std::unique_ptr<diele_func> make_analytic_headwing(Dataset &ds, const LibrpaOpti
         mf.get_n_spins(), headwing_basis_aux.nb_total, headwing_pbc, ds.comm_h, ds.blacs_h,
         headwing_kpara, use_full_bz_frame ? nullptr : &ds.scfk_blacs_ctxt, &desc_scf_wfc);
     optical->use_2d_dielectric = opts.use_2d_dielectric == LIBRPA_SWITCH_ON;
+    if (opts.use_2d_dielectric == LIBRPA_SWITCH_ON &&
+        ds.strict_2d_auxiliary_monopole_norm_squared > 0.0)
+    {
+        optical->configure_strict_2d_coulomb_head(
+            true, ds.strict_2d_auxiliary_monopole_norm_squared);
+    }
+    else
+    {
+        optical->configure_strict_2d_coulomb_head(opts.use_2d_dielectric == LIBRPA_SWITCH_ON);
+    }
     optical->use_soc = mf.get_n_spinor() > 1;
     // librpa_set_wg_ekb_efermi accepts IBZ occupations that carry the k-star
     // multiplicity, as native ABACUS band_out does. The SOC normalization below
@@ -461,7 +582,8 @@ std::unique_ptr<diele_func> make_analytic_headwing(Dataset &ds, const LibrpaOpti
     optical->debug = global::should_output(LIBRPA_VERBOSE_DEBUG);
     for (const auto &[atom, c] : ds.atoms.coords_frac)
         optical->coord_frac[atom] = {c.x, c.y, c.z};
-    if (use_headwing_symmetry && ds.symmetry_context.available &&
+    const bool headwing_uses_reduced_kmesh = mf.get_n_kpoints() < headwing_pbc.get_n_cells_bvk();
+    if (use_headwing_symmetry && headwing_uses_reduced_kmesh && ds.symmetry_context.available &&
         !ds.symmetry_context.kstars.empty())
     {
         optical->set_symmetry_context(ds.symmetry_context);
@@ -496,6 +618,15 @@ void initialize_ds_headwing(Dataset &ds, const LibrpaOptions &opts, const bool n
     }
 
     global::profiler.start("initialize_ds_headwing");
+
+    // Thermal nodes and occupations can change without changing their dimensions.
+    // Rebuild analytic data rather than reusing a previous temperature's cache.
+    if (ds.mf.get_fermi_dirac_reference().enabled ||
+        (ds.p_headwing && ds.p_headwing->get_meanfield_df().get_fermi_dirac_reference().enabled))
+    {
+        ds.p_headwing.reset();
+        ds.epsmacs_imagfreq.clear();
+    }
 
     if (ds.p_headwing && (!need_wing || ds.p_headwing->has_wing()))
     {

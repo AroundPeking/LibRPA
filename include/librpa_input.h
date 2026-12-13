@@ -71,7 +71,8 @@ void librpa_set_scf_dimension(LibrpaHandler* h, int nspins, int nkpts, int nstat
  * @param[in] nspins   Number of spin channels.
  * @param[in] nkpts    Number of k-points.
  * @param[in] nstates  Number of electronic states.
- * @param[in] wg       Occupation numbers (size: nspins * nkpts * nstates).
+ * @param[in] wg       Per-state occupation numbers as stored in band_out
+ *                     (size: nspins * nkpts * nstates).
  * @param[in] ekb      Eigenvalues (size: same as wg).
  * @param[in] efermi   Fermi level.
  *
@@ -82,6 +83,103 @@ void librpa_set_scf_dimension(LibrpaHandler* h, int nspins, int nkpts, int nstat
  */
 void librpa_set_wg_ekb_efermi(LibrpaHandler* h, int nspins, int nkpts, int nstates,
                               const double* wg, const double* ekb, double efermi);
+
+/**
+ * @brief Enable an explicit Fermi-Dirac occupation reference.
+ * @param[in] h                        Handler.
+ * @param[in] kbt_ha                   Positive thermal energy in Hartree.
+ * @param[in] chemical_potential_ha    Chemical potential in Hartree.
+ * @param[in] max_occupation_per_band  Maximum occupation, either one or two.
+ * @param[in] occupation_tolerance     Nonnegative absolute occupation tolerance.
+ */
+void librpa_set_fermi_dirac_reference(LibrpaHandler* h, double kbt_ha,
+                                      double chemical_potential_ha,
+                                      double max_occupation_per_band,
+                                      double occupation_tolerance);
+
+/** @brief Return to the legacy occupation model. */
+void librpa_clear_fermi_dirac_reference(LibrpaHandler* h);
+
+/**
+ * @brief Supply an external finite-temperature imaginary-time transform.
+ *
+ * All ranks supply identical data after the FD reference and SCF eigenvalues.
+ * Arrays are copied. Transform arrays are row-major [nfreq][ntau], with
+ * integral normalization and the exp(+i*nu*tau) convention. Rows correspond
+ * to consecutive bosonic indices 0..nfreq-1. Times lie strictly in (0,beta).
+ * The spectral bound must cover all same-spin SCF energy differences.
+ * At calculation time opts must select fd_matsubara and matching nfreq/ntau.
+ * This does not supply sparse-frequency summation weights or GW transforms.
+ * Invalid input leaves the previous external grid unchanged.
+ * @param[in] beta_ha_inv Inverse thermal energy, in inverse Hartree.
+ * @param[in] wmax_ha Positive spectral bound, in Hartree.
+ * @param[in] tolerance External approximation tolerance, strictly between 0 and 1.
+ */
+void librpa_set_external_thermal_time_grid(
+    LibrpaHandler* h, double beta_ha_inv, double wmax_ha, double tolerance,
+    int nfreq, int ntau, const double* times, const double* transform_real,
+    const double* transform_imag);
+
+/**
+ * @brief Supply an external sparse finite-temperature RPA quadrature.
+ *
+ * All ranks supply identical data after the FD reference and SCF eigenvalues.
+ * Arrays are copied before mutation. Times have length ntau and lie strictly
+ * inside (0,beta). Transform arrays are row-major [nfreq][ntau], with integral
+ * normalization and exp(+i*nu*tau). Each row sums to beta at zero frequency
+ * and to zero otherwise, to the external approximation tolerance.
+ * The nfreq indices start at zero and increase strictly; gaps are allowed.
+ * Correlation weights have length nfreq, may be signed, and represent the full
+ * RPA Matsubara sum including its tail. The static weight must equal 1/(2*beta)
+ * within 1e-10 relative error. No additional tail correction is applied.
+ * wmax_ha covers all same-spin SCF energy differences; rpa_wmax_ha >= wmax_ha
+ * bounds the RPA fit. Both bounds are finite and in Hartree. beta_ha_inv must
+ * match the FD reference; tolerance lies strictly in (0,1).
+ * Calculation opts must select fd_matsubara and matching nfreq/ntau.
+ * This is RPA-only and does not enable thermal GW. Invalid input preserves
+ * the previous external grid. The existing clear function clears either format.
+ */
+void librpa_set_external_thermal_rpa_grid(
+    LibrpaHandler* h, double beta_ha_inv, double wmax_ha, double rpa_wmax_ha,
+    double tolerance, int nfreq, int ntau, const double* times,
+    const int* frequency_indices, const double* correlation_weights,
+    const double* transform_real, const double* transform_imag);
+
+/** @brief Clear external thermal grid input; keep the FD occupation reference. */
+void librpa_clear_external_thermal_time_grid(LibrpaHandler* h);
+
+/**
+ * @brief Copy independent finite-temperature GW operators.
+ *
+ * All arrays are copied; no calculation is started by this setter. SCF energies
+ * and an FD reference must already be set; beta (Ha^-1) must match 1/kBT.
+ * Positive finite bounds in Ha cover G: abs(epsilon-mu), the Wc spectrum,
+ * and Sigma: sigma_wmax >= g_wmax + w_wmax (up to roundoff). W/Sigma spectral
+ * convergence and approximation accuracy remain the caller's responsibility.
+ * Beta, its inverse and beta*sigma_wmax must be finite.
+ * Tolerance is the external basis truncation tolerance, strictly in (0,1).
+ *
+ * Times increase strictly in (0,beta). Unique signed integer labels retain
+ * caller order: nu_m=2*pi*m/beta, omega_n=(2*n+1)*pi/beta. Bosonic labels must
+ * include zero and both m,-m; fermionic labels must include both n,-n-1.
+ * B[ntau][nboson] and F[nfermion][ntau] are row-major complex arrays supplied
+ * as separate real/imaginary parts. B maps Wc(i*nu) to Wc(tau) with exp(-i*nu*tau);
+ * F maps Sigma(tau) to Sigma(i*omega) with exp(+i*omega*tau). Coefficients
+ * include all normalization; beta*B[:,m=0] must equal 1 within 1e-10. There is
+ * no RPA static half weight, real projection or negative-mode completion.
+ * Dimensions are independent of response/RPA opts.nfreq/ntau. All ranks must
+ * supply identical metadata. Input is revalidated against the FD/SCF reference
+ * when calculation grids are initialized; stale metadata must be replaced or
+ * cleared. Invalid input leaves previously stored data and computed state intact.
+ */
+void librpa_set_external_thermal_gw_grid(
+    LibrpaHandler* h, double beta_ha_inv, double g_wmax_ha, double w_wmax_ha,
+    double sigma_wmax_ha, double tolerance, int ntau, int nboson, int nfermion,
+    const double* times, const int* bosonic_indices, const int* fermionic_indices,
+    const double* b_real, const double* b_imag, const double* f_real, const double* f_imag);
+
+/** @brief Clear GW operators only; keep the independent response grid and FD reference. */
+void librpa_clear_external_thermal_gw_grid(LibrpaHandler* h);
 
 /**
  * @brief Set wavefunction coefficients (real/imag separate arrays).

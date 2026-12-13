@@ -98,6 +98,16 @@ foreach(target
     test_symmetry_context
     test_si_density_symmetry
     test_task_helper
+    test_thermal_api
+    test_thermal_chi0
+    test_external_thermal_grid
+    test_external_thermal_api
+    test_external_thermal_rpa_grid
+    test_external_thermal_rpa_api
+    test_external_thermal_gw_api
+    test_thermal_gw_transform
+    test_thermal_gw_screening
+    test_thermal_occupation
     test_arbitrary_float
     test_geometry
     test_lebedev_laikov
@@ -137,6 +147,21 @@ add_test(NAME test_qpe_solver_mpi
   COMMAND mpirun -np 4 $<TARGET_FILE:test_qpe_solver>)
 set_tests_properties(test_qpe_solver_mpi PROPERTIES TIMEOUT 60)
 
+target_compile_definitions(test_external_thermal_grid PRIVATE
+  LIBRPA_SPARSE_TAU_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/data/sparse_ir_tau_beta8_wmax2.dat")
+config_test(test_external_thermal_gw 1)
+target_compile_definitions(test_external_thermal_gw PRIVATE
+  LIBRPA_SPARSE_GW_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/data/sparse_ir_gw_beta8_g1_w2.dat")
+target_compile_options(test_external_thermal_gw PRIVATE -UNDEBUG)
+set_tests_properties(test_external_thermal_gw PROPERTIES
+  ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+add_test(NAME test_rpa_logdet_mpi2 COMMAND mpirun -np 2 $<TARGET_FILE:test_rpa_logdet>)
+add_test(NAME test_external_thermal_gw_api_mpi2 COMMAND mpirun -np 2 $<TARGET_FILE:test_external_thermal_gw_api>)
+add_test(NAME test_rpa_logdet_mpi4 COMMAND mpirun -np 4 $<TARGET_FILE:test_rpa_logdet>)
+add_test(NAME test_rpa_headwing_mpi4 COMMAND mpirun -np 4 $<TARGET_FILE:test_rpa_headwing>)
+set_tests_properties(test_rpa_headwing test_rpa_headwing_mpi4 PROPERTIES
+  ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+
 # These suites use standard assert() and must remain active in Release builds.
 target_compile_options(test_sternheimer_rpa PRIVATE -UNDEBUG)
 target_compile_options(test_sternheimer_symmetry PRIVATE -UNDEBUG)
@@ -148,6 +173,19 @@ if(LIBRPA_USE_LIBRI)
 endif()
 
 target_sources(test_task_helper PRIVATE ../../driver/tasks/task_helper.cpp)
+target_compile_options(test_symmetry_context PRIVATE -UNDEBUG)
+target_compile_options(test_meanfield PRIVATE -UNDEBUG)
+target_compile_options(test_rpa_headwing PRIVATE -UNDEBUG)
+target_compile_options(test_si_density_symmetry PRIVATE -UNDEBUG)
+target_compile_options(test_thermal_gw_transform PRIVATE -UNDEBUG)
+
+# Internal thermal full-q Wc spacetime transform.
+config_test(test_thermal_wc_spacetime 1)
+target_compile_options(test_thermal_wc_spacetime PRIVATE -UNDEBUG)
+add_test(NAME test_thermal_wc_spacetime_mpi2
+  COMMAND mpirun -np 2 $<TARGET_FILE:test_thermal_wc_spacetime>)
+set_tests_properties(test_thermal_wc_spacetime test_thermal_wc_spacetime_mpi2 PROPERTIES
+  TIMEOUT 120 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
 # add 4-process tests
 foreach(target
   test_atomic_basis_blacs
@@ -404,4 +442,38 @@ if(TARGET test_crpa_soc AND LIBRPA_USE_DDLA)
         TIMEOUT 300 ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1")
     endforeach()
   endif()
+endif()
+
+if(LIBRPA_USE_LIBRI)
+  config_test(test_thermal_gw_spacetime 1)
+  config_test(test_thermal_sigc_symmetry 1)
+  config_test(test_thermal_sigc_symmetry_api 1)
+  add_test(NAME test_thermal_sigc_symmetry_api_mpi4
+    COMMAND mpirun -np 4 $<TARGET_FILE:test_thermal_sigc_symmetry_api>)
+  add_test(NAME test_thermal_sigc_symmetry_mpi4
+    COMMAND mpirun -np 4 $<TARGET_FILE:test_thermal_sigc_symmetry>)
+  set_tests_properties(test_thermal_sigc_symmetry test_thermal_sigc_symmetry_mpi4
+    test_thermal_sigc_symmetry_api test_thermal_sigc_symmetry_api_mpi4 PROPERTIES
+    ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+  config_test(test_generic_thermal_gw_api 1)
+  config_test(test_thermal_gw_prepare 1)
+  config_test(test_thermal_headwing_cache 1)
+  add_test(NAME test_thermal_headwing_cache_mpi4
+    COMMAND mpirun -np 4 $<TARGET_FILE:test_thermal_headwing_cache>)
+  add_test(NAME test_thermal_gw_prepare_mpi4
+    COMMAND mpirun -np 4 $<TARGET_FILE:test_thermal_gw_prepare>)
+  config_test(test_thermal_sigc_projection 1)
+  add_test(NAME test_generic_thermal_gw_api_mpi4
+    COMMAND mpirun -np 4 $<TARGET_FILE:test_generic_thermal_gw_api>)
+  add_test(NAME test_thermal_sigc_projection_mpi4
+    COMMAND mpirun -np 4 $<TARGET_FILE:test_thermal_sigc_projection>)
+  add_test(NAME test_thermal_gw_spacetime_mpi2
+    COMMAND mpirun -np 2 $<TARGET_FILE:test_thermal_gw_spacetime>)
+  set_tests_properties(test_thermal_gw_spacetime test_thermal_gw_spacetime_mpi2 PROPERTIES
+    ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+  foreach(target test_thermal_gw_spacetime test_thermal_sigc_symmetry
+      test_thermal_sigc_symmetry_api test_generic_thermal_gw_api
+      test_thermal_gw_prepare test_thermal_headwing_cache test_thermal_sigc_projection)
+    target_compile_options(${target} PRIVATE -UNDEBUG)
+  endforeach()
 endif()

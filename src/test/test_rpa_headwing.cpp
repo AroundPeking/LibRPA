@@ -27,10 +27,14 @@
 #include "../core/dielecmodel.h"
 #include "../core/epsilon.h"
 #include "../core/meanfield_mpi.h"
+#include <cstdint>
+#include <unistd.h>
 #include "../core/qpoint_view.h"
 #include "../core/qsgw/headwing_velocity.h"
 #include "../math/la_connector.h"
+#include "../math/matrix_m.h"
 #include "../io/global_io.h"
+#include "../math/lebedev_laikov.h"
 #include "../math/utils_matrix_m_mpi.h"
 #include "../mpi/base_blacs.h"
 #include "../mpi/base_mpi.h"
@@ -931,7 +935,7 @@ void test_strict_2d_headwing_prefactors_use_inplane_area()
     require_double_close(librpa_int::strict_2d_head_prefactor(area), librpa_int::TWO_PI / area,
                          1e-14);
     require_double_close(librpa_int::strict_2d_wing_prefactor(area),
-                         2.0 * std::sqrt(librpa_int::TWO_PI / area), 1e-14);
+                         std::sqrt(librpa_int::TWO_PI / area), 1e-14);
 }
 
 void test_strict_2d_auxiliary_normalization_is_computed_from_basis_metadata()
@@ -1071,6 +1075,279 @@ void test_strict_2d_rpa_trace_log_average_matches_dense_radial_quadrature()
     assert_complex_close(analytic, numeric, 2e-11);
 }
 
+void test_static_intraband_auxiliary_response_is_complete_outer_product()
+{
+    ComplexMatrix response(3, 3);
+    const std::vector<std::complex<double>> first{
+        {1.0, 0.0}, {0.4, -0.2}, {-0.1, 0.3}};
+    const std::vector<std::complex<double>> second{
+        {1.0, 0.0}, {-0.25, 0.1}, {0.6, 0.2}};
+    librpa_int::accumulate_static_intraband_auxiliary_response(first, 1.25, 0.4, response);
+    librpa_int::accumulate_static_intraband_auxiliary_response(second, 0.75, 0.2, response);
+
+    for (int i = 0; i != 3; ++i)
+    {
+        for (int j = 0; j != 3; ++j)
+        {
+            const auto expected = -0.4 * 1.25 * first[i] * std::conj(first[j])
+                                  -0.2 * 0.75 * second[i] * std::conj(second[j]);
+            assert_complex_close(response(i, j), expected, 1.0e-14);
+            assert_complex_close(response(i, j), std::conj(response(j, i)), 1.0e-14);
+        }
+    }
+}
+
+void test_finite_temperature_static_metallic_2d_radial_weights()
+{
+    matrix_m<std::complex<double>> regular_schur(3, 3, MAJOR::COL);
+    regular_schur.zero_out();
+    const std::vector<double> qx{1.0};
+    const std::vector<double> qy{0.0};
+    const std::vector<double> weights{2.0 * librpa_int::PI};
+    const std::vector<double> qmax{1.0};
+    const auto result = librpa_int::compute_metallic_static_2d_inverse_weights(
+        regular_schur, 2.0, 0.0, {}, qx, qy, weights, qmax, librpa_int::PI, 64);
+    require_double_close(result.bare_qminus1, 2.0, 1.0e-12);
+    require_double_close(result.volume, 1.0, 1.0e-12);
+    require_double_close(result.inverse_q1.real(), 0.5, 1.0e-12);
+    require_double_close(result.inverse_q2[0].real(), 1.0 / 3.0, 1.0e-12);
+    require_double_close(result.inverse_q3(0, 0).real(), 0.25, 1.0e-12);
+}
+
+double midpoint_radial_integral(const double qmax, const int intervals,
+                                const std::function<double(double)> &integrand)
+{
+    const double dq = qmax / static_cast<double>(intervals);
+    double value = 0.0;
+    for (int i = 0; i != intervals; ++i)
+        value += integrand((static_cast<double>(i) + 0.5) * dq);
+    return value * dq;
+}
+
+std::complex<double> midpoint_complex_radial_integral(
+    const double qmax, const int intervals,
+    const std::function<std::complex<double>(double)> &integrand)
+{
+    const double dq = qmax / static_cast<double>(intervals);
+    std::complex<double> value = 0.0;
+    for (int i = 0; i != intervals; ++i)
+        value += integrand((static_cast<double>(i) + 0.5) * dq);
+    return value * dq;
+}
+
+void test_metallic_static_3d_head_only_radial_integrals_match_direct_quadrature()
+{
+    constexpr double screening_wavevector_squared = 0.7;
+    for (const double qmax : {0.1, 0.8, 3.0})
+    {
+        const auto rpa_reference = midpoint_radial_integral(
+            qmax, 200000,
+            [](const double q)
+            {
+                constexpr double kappa_squared = screening_wavevector_squared;
+                const double ratio = kappa_squared / (q * q);
+                return q * q * (-ratio + std::log1p(ratio));
+            });
+        const auto wc_reference = midpoint_radial_integral(
+            qmax, 200000,
+            [](const double q)
+            {
+                constexpr double kappa_squared = screening_wavevector_squared;
+                return -2.0 * librpa_int::TWO_PI * kappa_squared
+                       / (q * q + kappa_squared);
+            });
+        require_double_close(
+            librpa_int::metallic_static_3d_head_only_rpa_radial_integral(
+                screening_wavevector_squared, qmax),
+            rpa_reference, 2.0e-10);
+        require_double_close(
+            librpa_int::metallic_static_3d_head_only_wc_radial_integral(
+                screening_wavevector_squared, qmax),
+            wc_reference, 2.0e-10);
+    }
+
+    constexpr double weak_screening_squared = 1.0e-20;
+    constexpr double qmax = 2.0;
+    const double leading_weak_screening =
+        -librpa_int::PI * std::pow(weak_screening_squared, 1.5) / 3.0;
+    require_double_close(
+        librpa_int::metallic_static_3d_head_only_rpa_radial_integral(
+            weak_screening_squared, qmax),
+        leading_weak_screening, 1.0e-34);
+    require_double_close(
+        librpa_int::metallic_static_3d_head_only_rpa_radial_integral(0.0, qmax), 0.0,
+        1.0e-30);
+    require_double_close(
+        librpa_int::metallic_static_3d_head_only_wc_radial_integral(0.0, qmax), 0.0,
+        1.0e-30);
+}
+
+void test_metallic_static_3d_converts_internal_reciprocal_units()
+{
+    require_double_close(librpa_int::metallic_static_3d_physical_q(0.25), 0.25 * librpa_int::TWO_PI,
+                         1.0e-15);
+    require_double_close(librpa_int::metallic_static_3d_physical_gamma_cell_volume(0.125),
+                         0.125 * std::pow(librpa_int::TWO_PI, 3), 1.0e-13);
+}
+
+void test_metallic_static_3d_inverse_weights_recover_head_only_wc()
+{
+    matrix_m<std::complex<double>> regular_schur(3, 3, MAJOR::COL);
+    for (int alpha = 0; alpha != 3; ++alpha) regular_schur(alpha, alpha) = 1.0;
+    constexpr double kappa_squared = 0.65;
+    const std::array<std::complex<double>, 3> no_qminus1{};
+    const std::vector<double> qx{1.0, -1.0, 0.0, 0.0, 0.0, 0.0};
+    const std::vector<double> qy{0.0, 0.0, 1.0, -1.0, 0.0, 0.0};
+    const std::vector<double> qz{0.0, 0.0, 0.0, 0.0, 1.0, -1.0};
+    const std::vector<double> angular_weights{0.7, 0.7, 1.1, 1.1, 2.3, 2.3};
+    const std::vector<double> qmax{0.35, 0.35, 0.8, 0.8, 1.25, 1.25};
+    double gamma_volume = 0.0;
+    for (std::size_t idir = 0; idir != qmax.size(); ++idir)
+        gamma_volume += angular_weights[idir] * std::pow(qmax[idir], 3) / 3.0;
+
+    const auto weights = librpa_int::compute_metallic_static_3d_inverse_weights(
+        regular_schur, kappa_squared, no_qminus1, qx, qy, qz, angular_weights, qmax, gamma_volume,
+        64);
+    const auto actual_wc = 2.0 * librpa_int::TWO_PI * (weights.inverse_q2 - weights.bare_qminus2);
+    const auto expected_wc = librpa_int::metallic_static_3d_head_only_wc_cell_average(
+        kappa_squared, angular_weights, qmax, gamma_volume);
+    assert_complex_close(actual_wc, expected_wc, 2.0e-12);
+    require_double_close(weights.volume, 1.0, 1.0e-14);
+    for (const auto &value : weights.inverse_q1) assert_complex_close(value, 0.0, 1.0e-14);
+}
+
+void test_metallic_static_3d_head_only_cell_average_handles_anisotropic_shape()
+{
+    constexpr double screening_wavevector_squared = 0.45;
+    const std::vector<double> angular_weights{0.7, 1.1, 2.3};
+    const std::vector<double> qmax{0.35, 0.8, 1.25};
+    double gamma_volume = 0.0;
+    double rpa_reference = 0.0;
+    double wc_reference = 0.0;
+    for (std::size_t idir = 0; idir != qmax.size(); ++idir)
+    {
+        gamma_volume += angular_weights[idir] * std::pow(qmax[idir], 3) / 3.0;
+        rpa_reference += angular_weights[idir] * midpoint_radial_integral(
+            qmax[idir], 200000,
+            [](const double q)
+            {
+                constexpr double kappa_squared = screening_wavevector_squared;
+                const double ratio = kappa_squared / (q * q);
+                return q * q * (-ratio + std::log1p(ratio));
+            });
+        wc_reference += angular_weights[idir] * midpoint_radial_integral(
+            qmax[idir], 200000,
+            [](const double q)
+            {
+                constexpr double kappa_squared = screening_wavevector_squared;
+                return -2.0 * librpa_int::TWO_PI * kappa_squared
+                       / (q * q + kappa_squared);
+            });
+    }
+    rpa_reference /= gamma_volume;
+    wc_reference /= gamma_volume;
+
+    require_double_close(
+        librpa_int::metallic_static_3d_head_only_rpa_cell_average(
+            screening_wavevector_squared, angular_weights, qmax, gamma_volume),
+        rpa_reference, 2.0e-10);
+    require_double_close(
+        librpa_int::metallic_static_3d_head_only_wc_cell_average(
+            screening_wavevector_squared, angular_weights, qmax, gamma_volume),
+        wc_reference, 2.0e-10);
+}
+
+void test_metallic_static_3d_rpa_trace_log_reduces_to_head_only_integral()
+{
+    matrix_m<std::complex<double>> head(3, 3, MAJOR::COL);
+    matrix_m<std::complex<double>> regular_schur(3, 3, MAJOR::COL);
+    for (int alpha = 0; alpha != 3; ++alpha) regular_schur(alpha, alpha) = 1.0;
+    constexpr double kappa_squared = 0.65;
+    const std::array<std::complex<double>, 3> no_qminus1{};
+    const std::vector<double> qx{1.0, 0.0, 0.0};
+    const std::vector<double> qy{0.0, 1.0, 0.0};
+    const std::vector<double> qz{0.0, 0.0, 1.0};
+    const std::vector<double> weights{0.7, 1.1, 2.3};
+    const std::vector<double> qmax{0.35, 0.8, 1.25};
+    double gamma_volume = 0.0;
+    for (std::size_t idir = 0; idir != qmax.size(); ++idir)
+        gamma_volume += weights[idir] * std::pow(qmax[idir], 3) / 3.0;
+
+    const auto actual = librpa_int::compute_metallic_static_3d_rpa_trace_log_average(
+        head, regular_schur, 0.0, 0.0, kappa_squared, kappa_squared, no_qminus1,
+        qx, qy, qz, weights, qmax, gamma_volume, 64);
+    const auto expected = librpa_int::metallic_static_3d_head_only_rpa_cell_average(
+        kappa_squared, weights, qmax, gamma_volume);
+    assert_complex_close(actual, expected, 2.0e-12);
+}
+
+void test_metallic_static_3d_rpa_trace_log_matches_direct_radial_quadrature()
+{
+    matrix_m<std::complex<double>> head(3, 3, MAJOR::COL);
+    head(0, 0) = {-0.20, 0.0};
+    head(1, 1) = {-0.35, 0.0};
+    head(2, 2) = {-0.10, 0.0};
+    head(0, 1) = {0.03, 0.01};
+    head(1, 0) = std::conj(head(0, 1));
+
+    matrix_m<std::complex<double>> regular_schur(3, 3, MAJOR::COL);
+    regular_schur(0, 0) = 1.30;
+    regular_schur(1, 1) = 1.45;
+    regular_schur(2, 2) = 1.20;
+    regular_schur(0, 1) = {0.04, -0.01};
+    regular_schur(1, 0) = std::conj(regular_schur(0, 1));
+
+    const std::complex<double> trace_body{-0.42, 0.0};
+    const std::complex<double> logdet_body{0.31, 0.0};
+    constexpr double kappa_squared = 0.72;
+    const std::complex<double> schur_qminus2{0.58, 0.0};
+    const std::array<std::complex<double>, 3> schur_qminus1{
+        std::complex<double>{0.08, 0.0}, std::complex<double>{-0.05, 0.0},
+        std::complex<double>{0.03, 0.0}};
+    const std::vector<double> qx{1.0, 0.0, 1.0 / std::sqrt(3.0)};
+    const std::vector<double> qy{0.0, 1.0, 1.0 / std::sqrt(3.0)};
+    const std::vector<double> qz{0.0, 0.0, 1.0 / std::sqrt(3.0)};
+    const std::vector<double> weights{0.7, 1.1, 2.3};
+    const std::vector<double> qmax{0.35, 0.8, 1.25};
+    double gamma_volume = 0.0;
+    std::complex<double> reference = 0.0;
+    for (std::size_t idir = 0; idir != qmax.size(); ++idir)
+    {
+        gamma_volume += weights[idir] * std::pow(qmax[idir], 3) / 3.0;
+        const double nx = qx[idir], ny = qy[idir], nz = qz[idir];
+        const auto directional_head =
+            nx * (nx * head(0, 0) + ny * head(0, 1) + nz * head(0, 2))
+            + ny * (nx * head(1, 0) + ny * head(1, 1) + nz * head(1, 2))
+            + nz * (nx * head(2, 0) + ny * head(2, 1) + nz * head(2, 2));
+        const auto directional_schur =
+            nx * (nx * regular_schur(0, 0) + ny * regular_schur(0, 1)
+                  + nz * regular_schur(0, 2))
+            + ny * (nx * regular_schur(1, 0) + ny * regular_schur(1, 1)
+                    + nz * regular_schur(1, 2))
+            + nz * (nx * regular_schur(2, 0) + ny * regular_schur(2, 1)
+                    + nz * regular_schur(2, 2));
+        const auto directional_qminus1 = nx * schur_qminus1[0]
+                                           + ny * schur_qminus1[1]
+                                           + nz * schur_qminus1[2];
+        reference += weights[idir] * midpoint_complex_radial_integral(
+            qmax[idir], 300000,
+            [&](const double q)
+            {
+                const auto schur = schur_qminus2 / (q * q)
+                                   + directional_qminus1 / q + directional_schur;
+                return q * q
+                       * (trace_body + directional_head - kappa_squared / (q * q)
+                          + logdet_body + std::log(schur));
+            });
+    }
+    reference /= gamma_volume;
+
+    const auto actual = librpa_int::compute_metallic_static_3d_rpa_trace_log_average(
+        head, regular_schur, trace_body, logdet_body, kappa_squared, schur_qminus2,
+        schur_qminus1, qx, qy, qz, weights, qmax, gamma_volume, 64);
+    assert_complex_close(actual, reference, 2.0e-10);
+}
+
 void test_strict_2d_inverse_head_average_has_linear_q_screening()
 {
     const std::complex<double> a{1.7, 0.0};
@@ -1175,6 +1452,16 @@ void test_strict_2d_gw_routes_gamma_through_complete_wc_average()
                   "missing head/wing data must keep the standard route");
 }
 
+void test_metallic_static_gw_routes_only_static_gamma_through_complete_wc_average()
+{
+    assert(librpa_int::use_metallic_static_complete_wc_gamma_route(true, 3, true, true, true));
+    assert(!librpa_int::use_metallic_static_complete_wc_gamma_route(false, 3, true, true, true));
+    assert(!librpa_int::use_metallic_static_complete_wc_gamma_route(true, 2, true, true, true));
+    assert(!librpa_int::use_metallic_static_complete_wc_gamma_route(true, 3, false, true, true));
+    assert(!librpa_int::use_metallic_static_complete_wc_gamma_route(true, 3, true, false, true));
+    assert(!librpa_int::use_metallic_static_complete_wc_gamma_route(true, 3, true, true, false));
+}
+
 void test_strict_2d_gw_fails_closed_for_incomplete_runtime_configuration()
 {
     require_condition(librpa_int::strict_2d_complete_wc_requested(true, 3, true),
@@ -1215,6 +1502,245 @@ void test_strict_2d_gw_fails_closed_for_incomplete_runtime_configuration()
 
 
 }
+
+
+void test_strict_2d_qshell_uses_minimum_image_q()
+{
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0});
+
+    const Vector3_Order<double> wrapped_q{11.0 / 12.0, 1.0 / 12.0, 0.0};
+    const auto minimum_q = librpa_int::strict_2d_minimum_image_q(pbc, wrapped_q);
+    require_double_close(minimum_q.x, -1.0 / 12.0, 1.0e-14);
+    require_double_close(minimum_q.y, 1.0 / 12.0, 1.0e-14);
+    require_double_close(minimum_q.z, 0.0, 1.0e-14);
+
+    using librpa_int::classify_strict_2d_qshell;
+    using librpa_int::Strict2dQshellRegion;
+    const double first_q_norm = 1.0 / 12.0;
+    assert(classify_strict_2d_qshell(0.0, first_q_norm) == Strict2dQshellRegion::gamma);
+    assert(classify_strict_2d_qshell(first_q_norm, first_q_norm) == Strict2dQshellRegion::first);
+    assert(classify_strict_2d_qshell(2.0 * first_q_norm, first_q_norm) ==
+           Strict2dQshellRegion::rest);
+}
+
+void test_strict_2d_qradial_partitions_rest_exactly()
+{
+    using librpa_int::classify_strict_2d_qradial;
+    using librpa_int::Strict2dQradialRegion;
+
+    const double first_q_norm = 0.125;
+    assert(classify_strict_2d_qradial(0.0, first_q_norm) ==
+           Strict2dQradialRegion::gamma_or_first);
+    assert(classify_strict_2d_qradial(first_q_norm, first_q_norm) ==
+           Strict2dQradialRegion::gamma_or_first);
+    assert(classify_strict_2d_qradial(1.5 * first_q_norm, first_q_norm) ==
+           Strict2dQradialRegion::near);
+    assert(classify_strict_2d_qradial(2.5 * first_q_norm, first_q_norm) ==
+           Strict2dQradialRegion::near);
+    assert(classify_strict_2d_qradial(2.5 * first_q_norm + 1.0e-9, first_q_norm) ==
+           Strict2dQradialRegion::middle);
+    assert(classify_strict_2d_qradial(4.5 * first_q_norm, first_q_norm) ==
+           Strict2dQradialRegion::middle);
+    assert(classify_strict_2d_qradial(4.5 * first_q_norm + 1.0e-9, first_q_norm) ==
+           Strict2dQradialRegion::far);
+
+    // The two numerically distinct lengths below are the same first shell in
+    // the MoS2 N12 grid; the difference comes from rounded lattice data.
+    const double mos2_first_q_norm = 0.1004876;
+    const double mos2_equivalent_first_q_norm = 0.1004992;
+    assert(classify_strict_2d_qradial(mos2_equivalent_first_q_norm, mos2_first_q_norm) ==
+           Strict2dQradialRegion::gamma_or_first);
+
+    assert(!librpa_int::strict_2d_qradial_is_corner(6.5 * first_q_norm, first_q_norm));
+    assert(librpa_int::strict_2d_qradial_is_corner(
+        (6.5 + 1.0e-9) * first_q_norm, first_q_norm));
+
+    const double hbn_first_q_norm = 0.12777240809249668;
+    assert(!librpa_int::strict_2d_qradial_is_corner(
+        6.0 * hbn_first_q_norm, hbn_first_q_norm));
+    assert(librpa_int::strict_2d_qradial_is_corner(
+        6.928203230275509 * hbn_first_q_norm, hbn_first_q_norm));
+}
+
+void test_strict_2d_first_shell_wc_block_diagnostic_is_exactly_additive()
+{
+    using librpa_int::strict_2d_first_shell_wc_block_diagnostic;
+    using librpa_int::strict_2d_wc_block_keeps;
+    using librpa_int::Strict2dWcBlock;
+
+    assert(strict_2d_first_shell_wc_block_diagnostic(nullptr) == Strict2dWcBlock::full);
+    assert(strict_2d_first_shell_wc_block_diagnostic("") == Strict2dWcBlock::full);
+    assert(strict_2d_first_shell_wc_block_diagnostic("head") == Strict2dWcBlock::head);
+    assert(strict_2d_first_shell_wc_block_diagnostic("wing") == Strict2dWcBlock::wing);
+    assert(strict_2d_first_shell_wc_block_diagnostic("body") == Strict2dWcBlock::body);
+
+    constexpr int dimension = 4;
+    constexpr int head_index = 2;
+    for (int row = 0; row != dimension; ++row)
+    {
+        for (int column = 0; column != dimension; ++column)
+        {
+            const int kept_count =
+                static_cast<int>(strict_2d_wc_block_keeps(Strict2dWcBlock::head, row, column,
+                                                          head_index)) +
+                static_cast<int>(strict_2d_wc_block_keeps(Strict2dWcBlock::wing, row, column,
+                                                          head_index)) +
+                static_cast<int>(strict_2d_wc_block_keeps(Strict2dWcBlock::body, row, column,
+                                                          head_index));
+            assert(kept_count == 1);
+
+            const std::complex<double> value{1.0 + row, -2.0 - column};
+            std::complex<double> reconstructed{0.0, 0.0};
+            for (const auto block :
+                 {Strict2dWcBlock::head, Strict2dWcBlock::wing, Strict2dWcBlock::body})
+                if (strict_2d_wc_block_keeps(block, row, column, head_index))
+                    reconstructed += value;
+            if (reconstructed != value) std::abort();
+        }
+    }
+
+    for (const auto block :
+         {Strict2dWcBlock::head, Strict2dWcBlock::wing, Strict2dWcBlock::body})
+        for (int row = 0; row != dimension; ++row)
+            for (int column = 0; column != dimension; ++column)
+                assert(strict_2d_wc_block_keeps(block, row, column, head_index) ==
+                       strict_2d_wc_block_keeps(block, column, row, head_index));
+
+    bool rejected = false;
+    try
+    {
+        (void)strict_2d_first_shell_wc_block_diagnostic("head-body");
+    }
+    catch (const std::invalid_argument &)
+    {
+        rejected = true;
+    }
+    assert(rejected);
+}
+
+void test_strict_2d_alpha_wc_diagnostic_requires_explicit_reference()
+{
+    assert(!librpa_int::strict_2d_alpha_wc_diagnostic_requested(nullptr));
+    assert(!librpa_int::strict_2d_alpha_wc_diagnostic_requested(""));
+    assert(librpa_int::strict_2d_alpha_wc_diagnostic_requested("0.25"));
+
+    bool rejected_other_value = false;
+    try
+    {
+        librpa_int::strict_2d_alpha_wc_diagnostic_requested("0.5");
+    }
+    catch (const std::invalid_argument &)
+    {
+        rejected_other_value = true;
+    }
+    assert(rejected_other_value);
+}
+
+void test_strict_2d_first_shell_analytic_wc_diagnostic_requires_explicit_enable()
+{
+    assert(!librpa_int::strict_2d_first_shell_analytic_wc_diagnostic_requested(nullptr));
+    assert(!librpa_int::strict_2d_first_shell_analytic_wc_diagnostic_requested(""));
+    assert(librpa_int::strict_2d_first_shell_analytic_wc_diagnostic_requested("enabled"));
+
+    bool rejected = false;
+    try
+    {
+        librpa_int::strict_2d_first_shell_analytic_wc_diagnostic_requested("true");
+    }
+    catch (const std::invalid_argument &)
+    {
+        rejected = true;
+    }
+    assert(rejected);
+}
+
+void test_strict_2d_finite_q_matrix_dump_selection_is_read_only_and_bounded()
+{
+    assert(!librpa_int::strict_2d_should_dump_finite_q_matrix(0, 0, true));
+    assert(librpa_int::strict_2d_should_dump_finite_q_matrix(1, 0, false));
+    assert(librpa_int::strict_2d_should_dump_finite_q_matrix(12, 0, false));
+    assert(!librpa_int::strict_2d_should_dump_finite_q_matrix(13, 0, false));
+    assert(!librpa_int::strict_2d_should_dump_finite_q_matrix(1, 1, false));
+
+    bool rejected = false;
+    try
+    {
+        (void)librpa_int::strict_2d_should_dump_finite_q_matrix(1, 0, false, 0);
+    }
+    catch (const std::invalid_argument &)
+    {
+        rejected = true;
+    }
+    assert(rejected);
+}
+
+void test_strict_2d_omega0_diagnostic_directory_is_explicit_and_normalized()
+{
+    assert(librpa_int::strict_2d_omega0_diagnostic_directory(nullptr).empty());
+    assert(librpa_int::strict_2d_omega0_diagnostic_directory("").empty());
+    assert(librpa_int::strict_2d_omega0_diagnostic_directory("omega0") == "omega0/");
+    assert(librpa_int::strict_2d_omega0_diagnostic_directory("omega0/") == "omega0/");
+}
+
+void test_strict_2d_omega0_override_basis_modes_are_mutually_exclusive()
+{
+    const auto none = librpa_int::strict_2d_omega0_override_directories(nullptr, nullptr);
+    assert(none.coulomb_basis.empty());
+    assert(none.auxiliary_basis.empty());
+
+    const auto auxiliary = librpa_int::strict_2d_omega0_override_directories(nullptr, "omega0_aux");
+    assert(auxiliary.coulomb_basis.empty());
+    assert(auxiliary.auxiliary_basis == "omega0_aux/");
+
+    bool rejected = false;
+    try
+    {
+        (void)librpa_int::strict_2d_omega0_override_directories("omega0_coul", "omega0_aux");
+    }
+    catch (const std::invalid_argument &)
+    {
+        rejected = true;
+    }
+    assert(rejected);
+}
+
+void test_strict_2d_omega0_override_reader_validates_shape_and_payload()
+{
+    // Each MPI rank (and concurrent test invocation) owns its fixture file.
+    const std::string path = "strict2d_omega0_override_test_" +
+                             std::to_string(librpa_int::global::mpi_comm_global_h.myid) + "_" +
+                             std::to_string(getpid()) + ".bin";
+    {
+        std::ofstream output(path, std::ios::binary | std::ios::trunc);
+        const char magic[8] = {'L', 'R', '2', 'D', 'W', 'C', '0', '1'};
+        const std::int32_t rows = 2, cols = 2;
+        const double values[8] = {1.0, 0.5, -2.0, 3.0, 4.0, -1.0, 0.25, 0.0};
+        output.write(magic, sizeof(magic));
+        output.write(reinterpret_cast<const char *>(&rows), sizeof(rows));
+        output.write(reinterpret_cast<const char *>(&cols), sizeof(cols));
+        output.write(reinterpret_cast<const char *>(values), sizeof(values));
+    }
+    const auto matrix = librpa_int::read_strict_2d_omega0_override_binary(path, 2);
+    assert(matrix.size() == 4);
+    assert_complex_close(matrix[0], {1.0, 0.5}, 1.0e-15);
+    assert_complex_close(matrix[1], {-2.0, 3.0}, 1.0e-15);
+    assert_complex_close(matrix[2], {4.0, -1.0}, 1.0e-15);
+    assert_complex_close(matrix[3], {0.25, 0.0}, 1.0e-15);
+
+    bool rejected_shape = false;
+    try
+    {
+        (void)librpa_int::read_strict_2d_omega0_override_binary(path, 3);
+    }
+    catch (const std::runtime_error &)
+    {
+        rejected_shape = true;
+    }
+    assert(rejected_shape);
+    std::remove(path.c_str());
+}
+
 
 void test_strict_2d_pw_wc_transforms_to_auxiliary_coulomb_basis()
 {
@@ -1282,6 +1808,102 @@ void test_strict_2d_wc_blocks_match_dense_finite_q_inverse()
     assert_complex_close(actual(0, 1), head_sqrt * (inv01 * cut_body_sqrt), 1e-13);
     assert_complex_close(actual(1, 0), cut_body_sqrt * inv10 * head_sqrt, 1e-13);
     assert_complex_close(actual(1, 1), cut_body_sqrt * cut_body_sqrt * (inv11 - 1.0), 1e-13);
+}
+
+void test_metallic_static_2d_wc_blocks_match_dense_finite_q_inverse()
+{
+    using complex = std::complex<double>;
+    constexpr int nbody = 2;
+    constexpr double q = 0.19;
+    constexpr double qhat_x = 0.6;
+    constexpr double qhat_y = 0.8;
+    const complex kappa{1.85, 0.0};
+
+    matrix_m<complex> body_inv(nbody, nbody, MAJOR::COL);
+    body_inv(0, 0) = {0.72, 0.0};
+    body_inv(0, 1) = {0.08, 0.02};
+    body_inv(1, 0) = std::conj(body_inv(0, 1));
+    body_inv(1, 1) = {0.91, 0.0};
+
+    matrix_m<complex> static_wing(nbody, 1, MAJOR::COL);
+    static_wing(0, 0) = {0.21, 0.04};
+    static_wing(1, 0) = {-0.13, 0.02};
+
+    matrix_m<complex> dynamic_wing(nbody, 3, MAJOR::COL);
+    dynamic_wing.zero_out();
+    dynamic_wing(0, 0) = {0.16, -0.03};
+    dynamic_wing(0, 1) = {-0.07, 0.05};
+    dynamic_wing(1, 0) = {0.11, 0.02};
+    dynamic_wing(1, 1) = {0.04, -0.06};
+
+    matrix_m<complex> bw(nbody, 3, MAJOR::COL);
+    matrix_m<complex> wb(3, nbody, MAJOR::COL);
+    for (int i = 0; i != nbody; ++i)
+        for (int alpha = 0; alpha != 3; ++alpha)
+        {
+            bw(i, alpha) = 0.0;
+            for (int j = 0; j != nbody; ++j)
+                bw(i, alpha) += body_inv(i, j) * dynamic_wing(j, alpha);
+            wb(alpha, i) = 0.0;
+            for (int j = 0; j != nbody; ++j)
+                wb(alpha, i) += std::conj(dynamic_wing(j, alpha)) * body_inv(j, i);
+        }
+
+    matrix_m<complex> regular_schur(3, 3, MAJOR::COL);
+    regular_schur.zero_out();
+    regular_schur(0, 0) = {0.16, 0.0};
+    regular_schur(0, 1) = {0.02, -0.01};
+    regular_schur(1, 0) = std::conj(regular_schur(0, 1));
+    regular_schur(1, 1) = {0.11, 0.0};
+
+    const auto actual = librpa_int::metallic_static_2d_wc_blocks_at_q(
+        body_inv, static_wing, bw, wb, regular_schur, kappa, qhat_x, qhat_y, q);
+
+    matrix_m<complex> body(nbody, nbody, MAJOR::COL);
+    librpa_int::inverse(body_inv, body);
+
+    std::array<complex, nbody> dynamic_direction{};
+    for (int i = 0; i != nbody; ++i)
+        dynamic_direction[static_cast<std::size_t>(i)] =
+            dynamic_wing(i, 0) * qhat_x + dynamic_wing(i, 1) * qhat_y;
+    complex regular_direction = 0.0;
+    for (int alpha = 0; alpha != 2; ++alpha)
+        for (int beta = 0; beta != 2; ++beta)
+        {
+            const double direction_alpha = alpha == 0 ? qhat_x : qhat_y;
+            const double direction_beta = beta == 0 ? qhat_x : qhat_y;
+            regular_direction += direction_alpha * regular_schur(alpha, beta) * direction_beta;
+        }
+    complex dynamic_head_regular = regular_direction;
+    for (int i = 0; i != nbody; ++i)
+        for (int j = 0; j != nbody; ++j)
+            dynamic_head_regular += std::conj(dynamic_direction[static_cast<std::size_t>(i)]) *
+                                    body_inv(i, j) * dynamic_direction[static_cast<std::size_t>(j)];
+
+    matrix_m<complex> dielectric(nbody + 1, nbody + 1, MAJOR::COL);
+    dielectric.zero_out();
+    const double sqrt_q = std::sqrt(q);
+    dielectric(0, 0) = 1.0 + kappa / q + q * dynamic_head_regular;
+    for (int i = 0; i != nbody; ++i)
+    {
+        dielectric(i + 1, 0) = static_wing(i, 0) / sqrt_q +
+                               sqrt_q * dynamic_direction[static_cast<std::size_t>(i)];
+        dielectric(0, i + 1) = std::conj(static_wing(i, 0)) / sqrt_q +
+                               sqrt_q * std::conj(dynamic_direction[static_cast<std::size_t>(i)]);
+        for (int j = 0; j != nbody; ++j) dielectric(i + 1, j + 1) = body(i, j);
+    }
+
+    matrix_m<complex> dielectric_inv(nbody + 1, nbody + 1, MAJOR::COL);
+    librpa_int::inverse(dielectric, dielectric_inv);
+    for (int i = 0; i != nbody + 1; ++i)
+        for (int j = 0; j != nbody + 1; ++j)
+        {
+            const double left_leg = i == 0 ? std::sqrt(librpa_int::TWO_PI / q) : 1.0;
+            const double right_leg = j == 0 ? std::sqrt(librpa_int::TWO_PI / q) : 1.0;
+            const complex expected = left_leg * right_leg *
+                                     (dielectric_inv(i, j) - (i == j ? 1.0 : 0.0));
+            assert_complex_close(actual(i, j), expected, 2e-12);
+        }
 }
 
 void test_strict_2d_wc_cell_average_matches_anisotropic_radial_quadrature()
@@ -1968,8 +2590,74 @@ void test_accumulate_wing_mu_for_pair_matches_original_formula()
     }
 }
 
-SymmetryKStarMember make_headwing_wfc_atom_swap_member(
-    const std::complex<double> &rot_0, const std::complex<double> &rot_1)
+void test_fd_wing_time_reversal_pair_and_degenerate_cancellation()
+{
+    const std::vector<double> omega{0.0, 0.5};
+    const std::complex<double> vertex{0.7, -0.2};
+    const std::array<std::complex<double>, 3> velocity{std::complex<double>{0.2, -0.1},
+                                                       std::complex<double>{-0.3, 0.4},
+                                                       std::complex<double>{0.15, 0.05}};
+    std::array<std::complex<double>, 3> reverse_velocity;
+    for (int a = 0; a < 3; ++a) reverse_velocity[a] = -std::conj(velocity[a]);
+    const double fm = 0.7;
+    const double fn = 0.2;
+    const double weight = 0.125;
+    const double difference =
+        librpa_int::headwing_transition_weight(2.0 * weight * fm, 2.0 * weight * fn, 1, false);
+    std::array<std::complex<double>, 6> original{}, combined{};
+    for (int partner = 0; partner < 2; ++partner)
+    {
+        const auto c = partner ? std::conj(vertex) : vertex;
+        const auto &v = partner ? reverse_velocity : velocity;
+        librpa_int::accumulate_wing_mu_for_pair(omega, v, c, 1.8, weight * fm * (1.0 - fn),
+                                                weight * fn * (1.0 - fm), original.data());
+        librpa_int::accumulate_wing_mu_for_pair(omega, v, c, 1.8, difference, 0.0, combined.data());
+    }
+    for (std::size_t i = 0; i < original.size(); ++i)
+        assert_complex_close(original[i], combined[i], 1.e-14);
+
+    std::array<std::complex<double>, 6> degenerate{};
+    const double equal_weight = 2.0 * weight * 0.5;
+    const double zero =
+        librpa_int::headwing_transition_weight(equal_weight, equal_weight, 1, false);
+    librpa_int::accumulate_wing_mu_for_pair(omega, velocity, vertex, 0.0, zero, 0.0,
+                                            degenerate.data());
+    for (const auto value : degenerate) assert_complex_close(value, 0.0, 1.e-14);
+    assert(std::abs(librpa_int::headwing_transition_weight(2.0 * weight, 0.0, 1, false) - weight) <
+           1.e-14);
+}
+
+void test_dynamic_intraband_wing_has_inverse_frequency_and_imaginary_phase()
+{
+    const std::vector<double> omega{0.0, 0.5, 2.0};
+    const std::array<std::complex<double>, 3> velocity{
+        std::complex<double>{1.0, 0.0}, std::complex<double>{-2.0, 0.0},
+        std::complex<double>{0.25, 0.0}};
+    const std::complex<double> auxiliary_vertex{0.7, -0.2};
+    constexpr double minus_fd_derivative = 1.25;
+    constexpr double kpoint_weight = 0.125;
+    std::array<std::complex<double>, 9> accumulated{};
+
+    librpa_int::accumulate_dynamic_intraband_wing_for_state(
+        omega, velocity, auxiliary_vertex, minus_fd_derivative, kpoint_weight,
+        accumulated.data());
+
+    for (int alpha = 0; alpha != 3; ++alpha)
+        assert_complex_close(accumulated[alpha], 0.0, 1.0e-14);
+    for (std::size_t ifreq = 1; ifreq != omega.size(); ++ifreq)
+    {
+        for (int alpha = 0; alpha != 3; ++alpha)
+        {
+            const auto expected = std::complex<double>{0.0, 1.0} * kpoint_weight
+                                  * minus_fd_derivative * auxiliary_vertex * velocity[alpha]
+                                  / omega[ifreq];
+            assert_complex_close(accumulated[ifreq * 3 + alpha], expected, 1.0e-14);
+        }
+    }
+}
+
+SymmetryKStarMember make_headwing_wfc_atom_swap_member(const std::complex<double> &rot_0,
+                                                       const std::complex<double> &rot_1)
 {
     SymmetryKStarMember member;
     member.spatial_isym = 0;
@@ -2989,6 +3677,690 @@ RI::Tensor<double> make_single_value_tensor(const double value)
     return RI::Tensor<double>({1UL, 1UL, 1UL}, data);
 }
 
+RI::Tensor<double> make_two_auxiliary_value_tensor(const double first, const double second)
+{
+    auto data = std::make_shared<std::valarray<double>>(2);
+    (*data)[0] = first;
+    (*data)[1] = second;
+    return RI::Tensor<double>({2UL, 1UL, 1UL}, data);
+}
+
+void test_finite_temperature_dynamic_intraband_wing_uses_diagonal_lri_vertex(
+    const BlacsCtxtHandler &blacs_h)
+{
+#ifdef LIBRPA_USE_LIBRI
+    constexpr double kbt = 0.25;
+    MeanField mf(1, 1, 1, 1);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = 0.0;
+    mf.get_weight()[0](0, 0) = 1.0;
+    mf.set_fermi_dirac_reference(
+        librpa_int::make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.0e-12));
+    auto &wfc = mf.get_eigenvectors()[0][0][0];
+    wfc.create(1, 1);
+    wfc(0, 0) = 1.0;
+
+    librpa_int::velocity_matrix_t velocity;
+    librpa_int::initialize_velocity_matrix(velocity, 1, 1, 1);
+    const std::array<double, 3> diagonal_velocity{1.0, 2.0, 3.0};
+    for (int alpha = 0; alpha != 3; ++alpha)
+        velocity[0][0][alpha](0, 0) = diagonal_velocity[alpha];
+
+    AtomicBasis basis_wfc({1});
+    AtomicBasis basis_abf({1});
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0});
+    pbc.set_kgrids_kvec(1, 1, 1, {0.0, 0.0, 0.0});
+    const std::vector<Vector3_Order<double>> kfrac{{0.0, 0.0, 0.0}};
+    const std::vector<double> omega{0.0, 0.5, 1.0};
+    const atpair_k_cplx_mat_t empty_vq;
+    librpa_int::Cs_LRI coefficients;
+    coefficients.use_libri = true;
+    if (librpa_int::global::mpi_comm_global_h.is_root())
+        coefficients.data_libri[0][{0, {0, 0, 0}}] = make_single_value_tensor(1.0);
+
+    diele_func df(mf, velocity, kfrac, basis_wfc, basis_abf, omega, 1, 1, 1, 1, pbc,
+                  librpa_int::global::mpi_comm_global_h, blacs_h);
+    assert(df.get_meanfield_df().get_fermi_dirac_reference().enabled);
+    auto coefficients_for_transform = coefficients.data_libri;
+    const auto transformed = df.transform_Cs2mnk(0, 0, coefficients_for_transform, 0);
+    const int diagonal_row = transformed.first.indx_g2l_r(0);
+    const int diagonal_col = transformed.first.indx_g2l_c(0);
+    int diagonal_owners = diagonal_row >= 0 && diagonal_col >= 0;
+    if (diagonal_owners)
+        assert_complex_close(transformed.second(diagonal_row, diagonal_col), 2.0, 1.0e-12);
+    MPI_Allreduce(MPI_IN_PLACE, &diagonal_owners, 1, MPI_INT, MPI_SUM,
+                  librpa_int::global::mpi_comm_global_h.comm);
+    assert(diagonal_owners == 1);
+    df.init(0.0, empty_vq);
+    df.cal_head();
+    df.cal_wing(coefficients, 0.0, empty_vq);
+
+    const double transformed_diagonal_vertex = 2.0;
+    const double dielectric_unit = std::sqrt(2.0 * librpa_int::TWO_PI);
+    const double spin_prefactor = 2.0;
+    const auto &static_wing_mu = df.get_static_intraband_chi0v_wing_mu();
+    assert(static_wing_mu.size() == 1);
+    assert_complex_close(static_wing_mu[0],
+                         -dielectric_unit * spin_prefactor * (1.0 / (4.0 * kbt))
+                             * transformed_diagonal_vertex,
+                         1.0e-12);
+
+    librpa_int::RpaHeadwingSettings settings;
+    const auto static_input = df.get_sternheimer_rpa_headwing_input(0, settings);
+    for (int alpha = 0; alpha != 3; ++alpha)
+        assert_complex_close(static_input.wing_mu(0, alpha), 0.0, 1.0e-12);
+
+    for (std::size_t ifreq = 1; ifreq != omega.size(); ++ifreq)
+    {
+        const auto input =
+            df.get_sternheimer_rpa_headwing_input(static_cast<int>(ifreq), settings);
+        for (int alpha = 0; alpha != 3; ++alpha)
+        {
+            const auto expected = std::complex<double>{0.0, 1.0} * dielectric_unit
+                                  * spin_prefactor * (1.0 / (4.0 * kbt))
+                                  * transformed_diagonal_vertex * diagonal_velocity[alpha]
+                                  / omega[ifreq];
+            assert_complex_close(input.wing_mu(0, alpha), expected, 1.0e-12);
+        }
+    }
+#else
+    (void)blacs_h;
+#endif
+}
+
+void test_fd_degenerate_headwing_is_basis_invariant(const BlacsCtxtHandler &blacs_h)
+{
+#ifdef LIBRPA_USE_LIBRI
+    const std::vector<double> omega{0.0, 0.5, 1.0};
+    const double kbt = 1.0e-4;
+    const double unit = std::sqrt(2.0 * librpa_int::TWO_PI);
+    const double minus_fd_derivative = -librpa_int::fermi_dirac_derivative(0.0, kbt);
+    // 4.2e-7 Ha reproduces a numerical Dirac-point splitting while remaining
+    // far below the finite-temperature scale used in this test.
+    for (const double splitting : {0.0, 4.2e-7})
+        for (const double angle : {0.0, 0.37, librpa_int::PI / 4.0})
+            for (const bool time_reversal_pair : {false, true})
+        {
+            const int nk = time_reversal_pair ? 4 : 1;
+            const int active_k = time_reversal_pair ? 1 : 0;
+            MeanField mf(1, nk, 2, 2);
+            mf.get_efermi() = 0.0;
+            for (int ik = 0; ik < nk; ++ik)
+                for (int n = 0; n < 2; ++n)
+                {
+                    mf.get_eigenvals()[0](ik, n) = 0.0;
+                    mf.get_weight()[0](ik, n) = 1.0 / nk;
+                }
+            mf.set_fermi_dirac_reference(
+                librpa_int::make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.e-12));
+            mf.get_eigenvals()[0](active_k, 0) = -splitting / 2.0;
+            mf.get_eigenvals()[0](active_k, 1) = splitting / 2.0;
+            auto &wfc = mf.get_eigenvectors()[0][0][active_k];
+            wfc.create(2, 2);
+            const auto phase = std::polar(1.0, 0.43);
+            wfc(0, 0) = std::cos(angle) * phase;
+            wfc(0, 1) = std::sin(angle) * phase;
+            wfc(1, 0) = -std::sin(angle);
+            wfc(1, 1) = std::cos(angle);
+            librpa_int::velocity_matrix_t velocity;
+            librpa_int::initialize_velocity_matrix(velocity, 1, nk, 2);
+            for (int a = 0; a < 3; ++a)
+                for (int m = 0; m < 2; ++m)
+                    for (int n = 0; n < 2; ++n)
+                        velocity[0][active_k][a](m, n) =
+                            (a + 1.0) *
+                            (std::conj(wfc(m, 0)) * wfc(n, 1) + std::conj(wfc(m, 1)) * wfc(n, 0));
+            if (time_reversal_pair)
+            {
+                mf.get_eigenvectors()[0][0][0] = wfc;
+                mf.get_eigenvectors()[0][0][2] = wfc;
+                mf.get_eigenvectors()[0][0][3] = librpa_int::conj(wfc);
+                for (int a = 0; a < 3; ++a)
+                    for (int m = 0; m < 2; ++m)
+                        for (int n = 0; n < 2; ++n)
+                            velocity[0][3][a](m, n) = -std::conj(velocity[0][1][a](m, n));
+            }
+            AtomicBasis basis_wfc({2});
+            AtomicBasis basis_abf({1});
+            PeriodicBoundaryData pbc;
+            pbc.set_latvec({1., 0., 0., 0., 1., 0., 0., 0., 1.});
+            const std::vector<Vector3_Order<double>> kfrac =
+                time_reversal_pair ? std::vector<Vector3_Order<double>>{{0., 0., 0.},
+                                                                        {0.25, 0., 0.},
+                                                                        {0.5, 0., 0.},
+                                                                        {0.75, 0., 0.}}
+                                   : std::vector<Vector3_Order<double>>{{0., 0., 0.}};
+            std::vector<double> kcart;
+            for (const auto &k : kfrac)
+                for (const double x : {k.x, k.y, k.z}) kcart.push_back(librpa_int::TWO_PI * x);
+            pbc.set_kgrids_kvec(nk, 1, 1, kcart);
+            const atpair_k_cplx_mat_t empty_vq;
+            librpa_int::Cs_LRI coefficients;
+            coefficients.use_libri = true;
+            if (librpa_int::global::mpi_comm_global_h.is_root())
+            {
+                // The two LRI centers give C = I + sigma_x, with Tr(C v_x) = 2.
+                auto data = std::make_shared<std::valarray<double>>(0.5, 4);
+                coefficients.data_libri[0][{0, {0, 0, 0}}] =
+                    RI::Tensor<double>({1UL, 2UL, 2UL}, data);
+            }
+            diele_func df(mf, velocity, kfrac, basis_wfc, basis_abf, omega, 2, 2, 1, 1, pbc,
+                          librpa_int::global::mpi_comm_global_h, blacs_h);
+            df.init(0.0, empty_vq);
+            df.cal_head();
+            df.cal_wing(coefficients, 0.0, empty_vq);
+            assert_complex_close(df.get_static_intraband_chi0v_wing_mu().at(0),
+                                 -4.0 * unit * minus_fd_derivative, 1.e-7);
+            require_double_close(df.get_static_intraband_screening_wavevector_squared(),
+                                 16.0 * librpa_int::PI * minus_fd_derivative, 1.e-7);
+            librpa_int::RpaHeadwingSettings settings;
+            for (int iw = 1; iw < 3; ++iw)
+            {
+                const auto head = df.get_rpa_chi0v_head(iw);
+                const auto input = df.get_sternheimer_rpa_headwing_input(iw, settings);
+                for (int a = 0; a < 3; ++a)
+                {
+                    const auto expected_wing =
+                        std::complex<double>(0., 4.0 * unit * minus_fd_derivative) *
+                                               (time_reversal_pair ? 0.0 : a + 1.0) / omega[iw];
+                    assert_complex_close(input.wing_mu(0, a), expected_wing, 1.e-7);
+                    for (int b = 0; b < 3; ++b)
+                        assert_complex_close(head(a, b),
+                                             (time_reversal_pair ? -8.0 : -16.0) * librpa_int::PI *
+                                                 minus_fd_derivative * (a + 1.0) * (b + 1.0) /
+                                                 (omega[iw] * omega[iw]),
+                                             1.e-7);
+                }
+            }
+        }
+#else
+    (void)blacs_h;
+#endif
+}
+
+void test_finite_temperature_static_metallic_rpa_gamma_path(const BlacsCtxtHandler &blacs_h)
+{
+#ifdef LIBRPA_USE_LIBRI
+    constexpr double kbt = 0.25;
+    MeanField mf(1, 1, 1, 1);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = 0.0;
+    mf.get_weight()[0](0, 0) = 1.0;
+    mf.set_fermi_dirac_reference(
+        librpa_int::make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.0e-12));
+    auto &wfc = mf.get_eigenvectors()[0][0][0];
+    wfc.create(1, 1);
+    wfc(0, 0) = 1.0;
+
+    librpa_int::velocity_matrix_t velocity;
+    librpa_int::initialize_velocity_matrix(velocity, 1, 1, 1);
+    AtomicBasis basis_wfc({1});
+    AtomicBasis basis_abf({2});
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0});
+    pbc.set_kgrids_kvec(1, 1, 1, {0.0, 0.0, 0.0});
+    const std::vector<Vector3_Order<double>> kfrac{{0.0, 0.0, 0.0}};
+    const std::vector<double> omega{0.0, 0.5};
+    const atpair_k_cplx_mat_t empty_vq;
+    librpa_int::Cs_LRI coefficients;
+    coefficients.use_libri = true;
+    if (librpa_int::global::mpi_comm_global_h.is_root())
+        coefficients.data_libri[0][{0, {0, 0, 0}}] =
+            make_two_auxiliary_value_tensor(1.0, 0.01);
+
+    diele_func df(mf, velocity, kfrac, basis_wfc, basis_abf, omega, 1, 1, 1, 2, pbc,
+                  librpa_int::global::mpi_comm_global_h, blacs_h);
+    df.init(0.0, empty_vq);
+    df.cal_head();
+    df.cal_wing(coefficients, 0.0, empty_vq);
+
+    ArrayDesc desc_coulomb(blacs_h);
+    desc_coulomb.init_square_blk(2, 2, 0, 0);
+    auto identity_sqrt_coulomb = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    for (int i = 0; i != 2; ++i)
+    {
+        const int iloc = desc_coulomb.indx_g2l_r(i);
+        const int jloc = desc_coulomb.indx_g2l_c(i);
+        if (iloc >= 0 && jloc >= 0) identity_sqrt_coulomb(iloc, jloc) = 1.0;
+    }
+    df.wing_mu_to_lambda(identity_sqrt_coulomb, desc_coulomb, 2);
+    const auto &static_wing_mu = df.get_static_intraband_chi0v_wing_mu();
+    const auto &static_wing = df.get_static_intraband_chi0v_wing();
+    assert(static_wing_mu.size() == 2);
+    assert(static_wing.size() == 1);
+    assert_complex_close(static_wing[0], static_wing_mu[1], 1.0e-12);
+
+    auto response = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    const int body_row = desc_coulomb.indx_g2l_r(1);
+    const int body_col = desc_coulomb.indx_g2l_c(1);
+    if (body_row >= 0 && body_col >= 0) response(body_row, body_col) = -0.2;
+    librpa_int::RpaHeadwingSettings settings;
+    settings.enabled = true;
+    settings.rpa_headwing_mode = "qavg";
+    const auto static_gamma = df.compute_rpa_trace_log_average(response, 0, desc_coulomb, settings);
+    assert(std::isfinite(static_gamma.real()));
+    assert(std::isfinite(static_gamma.imag()));
+    assert(std::abs(static_gamma.imag()) < 1.0e-10);
+    assert(static_gamma.real() < -0.2 + std::log(1.2));
+#else
+    (void)blacs_h;
+#endif
+}
+
+
+void test_complete_gamma_basis_bridge_with_mixed_charge_channel(const BlacsCtxtHandler &blacs_h)
+{
+    constexpr int n = 3;
+    using C = std::complex<double>;
+    C u[n][n], e[n][n] = {{1.4, C{0.2, 0.1}, C{0.05, -0.03}},
+                          {C{0.2, -0.1}, 2.1, C{-0.1, 0.07}},
+                          {C{0.05, 0.03}, C{-0.1, -0.07}, 3.0}};
+    C wc[n][n] = {{-2.0, C{0.15, -0.08}, C{-0.04, 0.02}},
+                  {C{0.15, 0.08}, -0.3, C{0.06, 0.09}},
+                  {C{-0.04, -0.02}, C{0.06, -0.09}, -0.2}};
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+            u[i][j] = std::polar(1.0 / std::sqrt(3.0), librpa_int::TWO_PI * i * j / 3.0);
+    ArrayDesc desc(blacs_h);
+    desc.init_square_blk_capped(n, n, 1, 0, 0);
+    auto basis = init_local_mat<C>(desc, MAJOR::COL);
+    auto abf = init_local_mat<C>(desc, MAJOR::COL);
+    auto projected = init_local_mat<C>(desc, MAJOR::COL);
+    auto work = init_local_mat<C>(desc, MAJOR::COL);
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < n; ++j)
+        {
+            const int il = desc.indx_g2l_r(i), jl = desc.indx_g2l_c(j);
+            if (il < 0 || jl < 0) continue;
+            basis(il, jl) = u[i][j];
+            C value = 0.0;
+            for (int a = 0; a < n; ++a)
+                for (int b = 0; b < n; ++b)
+                    value += u[i][a] * e[a][b] * std::conj(u[j][b]);
+            abf(il, jl) = value;
+        }
+    const auto original = abf.copy();
+    for (const int active : {n, n - 1})
+    {
+        abf = original.copy();
+        librpa_int::project_blacs_matrix_in_basis(abf, basis, desc, active, work, projected);
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j)
+            {
+                const int il = desc.indx_g2l_r(i), jl = desc.indx_g2l_c(j);
+                if (il < 0 || jl < 0) continue;
+                const C expected = i < active && j < active ? e[i][j] : C{};
+                assert_complex_close(projected(il, jl), expected, 2.0e-12);
+                // Stand-in for the complete integrated Wc, including both wings and body.
+                projected(il, jl) = wc[i][j];
+            }
+        librpa_int::restore_blacs_matrix_from_basis(projected, basis, desc, active, work, abf);
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j)
+            {
+                const int il = desc.indx_g2l_r(i), jl = desc.indx_g2l_c(j);
+                if (il < 0 || jl < 0) continue;
+                C expected = 0.0;
+                for (int a = 0; a < active; ++a)
+                    for (int b = 0; b < active; ++b)
+                        expected += u[i][a] * wc[a][b] * std::conj(u[j][b]);
+                assert_complex_close(abf(il, jl), expected, 2.0e-12);
+            }
+        // Nontrivial Coulomb legs must be transformed too. Check the composed
+        // L (epsilon^-1-I) L operator against a direct dense-basis contraction.
+        const double legs[n]{3.0, 1.4, 0.6};
+        auto legs_abf = init_local_mat<C>(desc, MAJOR::COL);
+        auto legs_c = init_local_mat<C>(desc, MAJOR::COL);
+        auto corr = init_local_mat<C>(desc, MAJOR::COL);
+        auto product = init_local_mat<C>(desc, MAJOR::COL);
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j)
+            {
+                const int il = desc.indx_g2l_r(i), jl = desc.indx_g2l_c(j);
+                if (il < 0 || jl < 0) continue;
+                C value = 0.0;
+                for (int a = 0; a < n; ++a)
+                    value += u[i][a] * legs[a] * std::conj(u[j][a]);
+                legs_abf(il, jl) = value;
+                corr(il, jl) = i < active && j < active ? wc[i][j] : C{};
+            }
+        librpa_int::project_blacs_matrix_in_basis(legs_abf, basis, desc, active, work, legs_c);
+        librpa_int::ScalapackConnector::pgemm_f('N', 'N', n, n, n, C{1.0}, legs_c.ptr(), 1, 1, desc.desc,
+                                    corr.ptr(), 1, 1, desc.desc, C{}, work.ptr(), 1, 1, desc.desc);
+        librpa_int::ScalapackConnector::pgemm_f('N', 'N', n, n, n, C{1.0}, work.ptr(), 1, 1, desc.desc,
+                                    legs_c.ptr(), 1, 1, desc.desc, C{}, product.ptr(), 1, 1, desc.desc);
+        librpa_int::restore_blacs_matrix_from_basis(product, basis, desc, active, work, abf);
+        for (int i = 0; i < n; ++i)
+            for (int j = 0; j < n; ++j)
+            {
+                const int il = desc.indx_g2l_r(i), jl = desc.indx_g2l_c(j);
+                if (il < 0 || jl < 0) continue;
+                C expected = 0.0;
+                for (int a = 0; a < active; ++a)
+                    for (int b = 0; b < active; ++b)
+                        expected += u[i][a] * legs[a] * wc[a][b] * legs[b] * std::conj(u[j][b]);
+                assert_complex_close(abf(il, jl), expected, 2.0e-11);
+            }
+    }
+}
+
+void test_finite_temperature_static_metallic_gw_gamma_path(const BlacsCtxtHandler &blacs_h)
+{
+#ifdef LIBRPA_USE_LIBRI
+    constexpr double kbt = 0.25;
+    MeanField mf(1, 1, 1, 1);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = 0.0;
+    mf.get_weight()[0](0, 0) = 1.0;
+    mf.set_fermi_dirac_reference(librpa_int::make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.0e-12));
+    auto &wfc = mf.get_eigenvectors()[0][0][0];
+    wfc.create(1, 1);
+    wfc(0, 0) = 1.0;
+
+    librpa_int::velocity_matrix_t velocity;
+    librpa_int::initialize_velocity_matrix(velocity, 1, 1, 1);
+    AtomicBasis basis_wfc({1});
+    AtomicBasis basis_abf({2});
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0});
+    pbc.set_kgrids_kvec(1, 1, 1, {0.0, 0.0, 0.0});
+    const std::vector<Vector3_Order<double>> kfrac{{0.0, 0.0, 0.0}};
+    const std::vector<double> omega{0.0, 0.5};
+    const atpair_k_cplx_mat_t empty_vq;
+    librpa_int::Cs_LRI coefficients;
+    coefficients.use_libri = true;
+    if (librpa_int::global::mpi_comm_global_h.is_root())
+        coefficients.data_libri[0][{0, {0, 0, 0}}] = make_two_auxiliary_value_tensor(1.0, 0.01);
+
+    diele_func df(mf, velocity, kfrac, basis_wfc, basis_abf, omega, 1, 1, 1, 2, pbc,
+                  librpa_int::global::mpi_comm_global_h, blacs_h);
+    df.init(0.0, empty_vq);
+    df.cal_head();
+    df.cal_wing(coefficients, 0.0, empty_vq);
+
+    ArrayDesc desc_coulomb(blacs_h);
+    desc_coulomb.init_square_blk(2, 2, 0, 0);
+    auto identity_sqrt_coulomb = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    for (int i = 0; i != 2; ++i)
+    {
+        const int iloc = desc_coulomb.indx_g2l_r(i);
+        const int jloc = desc_coulomb.indx_g2l_c(i);
+        if (iloc >= 0 && jloc >= 0) identity_sqrt_coulomb(iloc, jloc) = 1.0;
+    }
+    df.wing_mu_to_lambda(identity_sqrt_coulomb, desc_coulomb, 2);
+    assert(df.is_metallic_static_frequency(0));
+    assert(!df.is_metallic_static_frequency(1));
+
+    auto quadrature = librpa_int::lebedev_laikov::grid(5810);
+    std::vector<double> angular_weights(quadrature.weights.size());
+    std::vector<double> physical_qmax(quadrature.weights.size());
+    for (std::size_t idir = 0; idir != quadrature.weights.size(); ++idir)
+    {
+        angular_weights[idir] = 2.0 * librpa_int::TWO_PI * quadrature.weights[idir];
+        const double maximum_component =
+            std::max({std::abs(quadrature.x[idir]), std::abs(quadrature.y[idir]),
+                      std::abs(quadrature.z[idir])});
+        physical_qmax[idir] = librpa_int::TWO_PI * 0.5 / maximum_component;
+    }
+    const double physical_gamma_volume = std::pow(librpa_int::TWO_PI, 3);
+    double bare_qminus2 = 0.0;
+    for (std::size_t idir = 0; idir != angular_weights.size(); ++idir)
+        bare_qminus2 += angular_weights[idir] * physical_qmax[idir] / physical_gamma_volume;
+
+    const auto &static_wing = df.get_static_intraband_chi0v_wing();
+    assert(static_wing.size() == 1);
+    matrix_m<std::complex<double>> regular_schur(3, 3, MAJOR::COL);
+    for (int alpha = 0; alpha != 3; ++alpha) regular_schur(alpha, alpha) = 1.0;
+    const auto schur_qminus2 =
+        df.get_static_intraband_screening_wavevector_squared() - std::norm(static_wing[0]) / 1.2;
+    const std::array<std::complex<double>, 3> no_qminus1{};
+    const auto inverse_weights = librpa_int::compute_metallic_static_3d_inverse_weights(
+        regular_schur, schur_qminus2, no_qminus1, quadrature.x, quadrature.y, quadrature.z,
+        angular_weights, physical_qmax, physical_gamma_volume);
+
+    auto projected_coulomb_sqrt = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    const int head_row = desc_coulomb.indx_g2l_r(0);
+    const int head_col = desc_coulomb.indx_g2l_c(0);
+    const int body_row = desc_coulomb.indx_g2l_r(1);
+    const int body_col = desc_coulomb.indx_g2l_c(1);
+    if (head_row >= 0 && head_col >= 0)
+        projected_coulomb_sqrt(head_row, head_col) =
+            std::sqrt(2.0 * librpa_int::TWO_PI * bare_qminus2);
+    if (body_row >= 0 && body_col >= 0) projected_coulomb_sqrt(body_row, body_col) = 1.0;
+
+    auto epsilon = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    if (head_row >= 0 && head_col >= 0) epsilon(head_row, head_col) = 1.0;
+    if (body_row >= 0 && body_col >= 0) epsilon(body_row, body_col) = 1.2;
+    df.rewrite_metallic_static_wc(epsilon, 0, desc_coulomb, projected_coulomb_sqrt);
+
+    const auto expected_head =
+        2.0 * librpa_int::TWO_PI * (inverse_weights.inverse_q2 - inverse_weights.bare_qminus2);
+    const auto body_inverse_static = static_wing[0] / 1.2;
+    const auto static_adjoint_body_inverse = std::conj(static_wing[0]) / 1.2;
+    const auto expected_body_head =
+        std::sqrt(2.0 * librpa_int::TWO_PI) * body_inverse_static * inverse_weights.inverse_q2;
+    const auto expected_head_body = std::sqrt(2.0 * librpa_int::TWO_PI) *
+                                    static_adjoint_body_inverse * inverse_weights.inverse_q2;
+    const auto expected_body =
+        1.0 / 1.2 - 1.0 +
+        body_inverse_static * static_adjoint_body_inverse * inverse_weights.inverse_q2;
+    if (head_row >= 0 && head_col >= 0)
+        assert_complex_close(epsilon(head_row, head_col), expected_head, 3.0e-10);
+    if (body_row >= 0 && head_col >= 0)
+        assert_complex_close(epsilon(body_row, head_col), expected_body_head, 3.0e-10);
+    if (head_row >= 0 && body_col >= 0)
+        assert_complex_close(epsilon(head_row, body_col), expected_head_body, 3.0e-10);
+    if (body_row >= 0 && body_col >= 0)
+        assert_complex_close(epsilon(body_row, body_col), expected_body, 3.0e-10);
+
+    // Normalize the existing analytic result by its original diagonal Coulomb roots.
+    const double original_head_root = std::sqrt(2.0 * librpa_int::TWO_PI * bare_qminus2);
+    const std::complex<double> normalized[2][2] = {
+        {expected_head / (original_head_root * original_head_root),
+         expected_head_body / original_head_root},
+        {expected_body_head / original_head_root, expected_body}};
+    const std::complex<double> mixed_root[2][2] = {
+        {{2.0, 0.0}, {0.12, 0.07}}, {{0.12, -0.07}, {1.4, 0.0}}};
+    assert(mixed_root[0][0].real() * mixed_root[1][1].real() -
+               std::norm(mixed_root[0][1]) >
+           0.0);
+    std::complex<double> expected_mixed[2][2]{};
+    for (int i = 0; i != 2; ++i)
+        for (int j = 0; j != 2; ++j)
+            for (int a = 0; a != 2; ++a)
+                for (int b = 0; b != 2; ++b)
+                    expected_mixed[i][j] +=
+                        mixed_root[i][a] * normalized[a][b] * mixed_root[b][j];
+
+    auto mixed_coulomb_sqrt = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    for (int i = 0; i != 2; ++i)
+    {
+        const int iloc = desc_coulomb.indx_g2l_r(i);
+        if (iloc < 0) continue;
+        for (int j = 0; j != 2; ++j)
+        {
+            const int jloc = desc_coulomb.indx_g2l_c(j);
+            if (jloc >= 0) mixed_coulomb_sqrt(iloc, jloc) = mixed_root[i][j];
+        }
+    }
+    auto mixed_epsilon = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    if (head_row >= 0 && head_col >= 0) mixed_epsilon(head_row, head_col) = 1.0;
+    if (body_row >= 0 && body_col >= 0) mixed_epsilon(body_row, body_col) = 1.2;
+    df.rewrite_metallic_static_wc(mixed_epsilon, 0, desc_coulomb, mixed_coulomb_sqrt);
+    for (int i = 0; i != 2; ++i)
+    {
+        const int iloc = desc_coulomb.indx_g2l_r(i);
+        if (iloc < 0) continue;
+        for (int j = 0; j != 2; ++j)
+        {
+            const int jloc = desc_coulomb.indx_g2l_c(j);
+            if (jloc >= 0)
+                assert_complex_close(mixed_epsilon(iloc, jloc), expected_mixed[i][j], 3.0e-10);
+        }
+    }
+#else
+    (void)blacs_h;
+#endif
+}
+
+void test_finite_temperature_3d_gw_preserves_wing_mu_after_projection(
+    const BlacsCtxtHandler &blacs_h)
+{
+#ifdef LIBRPA_USE_LIBRI
+    constexpr double kbt = 0.25;
+    MeanField mf(1, 1, 2, 2);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = -0.1;
+    mf.get_eigenvals()[0](0, 1) = 0.3;
+    mf.get_weight()[0](0, 0) = 2.0 / (1.0 + std::exp(-0.1 / kbt));
+    mf.get_weight()[0](0, 1) = 2.0 / (1.0 + std::exp(0.3 / kbt));
+    mf.set_fermi_dirac_reference(librpa_int::make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.0e-12));
+    auto &wfc = mf.get_eigenvectors()[0][0][0];
+    wfc.create(2, 2);
+    wfc(0, 0) = 1.0;
+    wfc(1, 1) = 1.0;
+
+    librpa_int::velocity_matrix_t velocity;
+    librpa_int::initialize_velocity_matrix(velocity, 1, 1, 2);
+    for (int alpha = 0; alpha != 3; ++alpha)
+    {
+        velocity[0][0][alpha](0, 0) = 0.25;
+        velocity[0][0][alpha](1, 0) = 0.6;
+        velocity[0][0][alpha](0, 1) = 0.6;
+    }
+    AtomicBasis basis_wfc({2});
+    AtomicBasis basis_abf({2});
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0});
+    pbc.set_kgrids_kvec(1, 1, 1, {0.0, 0.0, 0.0});
+    const std::vector<Vector3_Order<double>> kfrac{{0.0, 0.0, 0.0}};
+    const std::vector<double> omega{0.0, 0.5};
+    const atpair_k_cplx_mat_t empty_vq;
+    librpa_int::Cs_LRI coefficients;
+    coefficients.use_libri = true;
+    if (librpa_int::global::mpi_comm_global_h.is_root())
+    {
+        RI::Tensor<double> cs({2, 2, 2});
+        cs(0, 0, 0) = 1.0;
+        cs(0, 1, 0) = 0.35;
+        cs(1, 0, 0) = 0.35;
+        cs(1, 1, 0) = 0.8;
+        cs(0, 0, 1) = 0.05;
+        cs(0, 1, 1) = 0.4;
+        cs(1, 0, 1) = 0.4;
+        cs(1, 1, 1) = 0.15;
+        coefficients.data_libri[0][{0, {0, 0, 0}}] = cs;
+    }
+
+    diele_func df(mf, velocity, kfrac, basis_wfc, basis_abf, omega, 2, 2, 1, 2, pbc,
+                  librpa_int::global::mpi_comm_global_h, blacs_h);
+    df.init(0.0, empty_vq);
+    df.cal_head();
+    df.cal_wing(coefficients, 0.0, empty_vq);
+
+    const auto wing_mu_before = df.get_wing_auxiliary();
+    assert(wing_mu_before.size() == omega.size());
+    double dynamic_wing_max = 0.0;
+    for (int mu = 0; mu != 2; ++mu)
+        for (int alpha = 0; alpha != 3; ++alpha)
+            dynamic_wing_max = std::max(dynamic_wing_max, std::abs(wing_mu_before[1](mu, alpha)));
+    assert(dynamic_wing_max > 1.0e-4);
+
+    ArrayDesc desc_coulomb(blacs_h);
+    desc_coulomb.init_square_blk(2, 2, 0, 0);
+    auto identity_sqrt_coulomb = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    for (int i = 0; i != 2; ++i)
+    {
+        const int iloc = desc_coulomb.indx_g2l_r(i);
+        const int jloc = desc_coulomb.indx_g2l_c(i);
+        if (iloc >= 0 && jloc >= 0) identity_sqrt_coulomb(iloc, jloc) = 1.0;
+    }
+    df.wing_mu_to_lambda(identity_sqrt_coulomb, desc_coulomb, 2);
+
+    // Regression guard for commit 1e39ad5d: wing_mu must remain intact after
+    // wing_mu_to_lambda() so 3D GW option_dielect_func==3 can access wing_mu.at(ifreq)
+    // for dynamic frequencies (ifreq >= 1) after projecting the static intraband wing.
+    const auto &wing_mu_after = df.get_wing_auxiliary();
+    assert(wing_mu_after.size() == omega.size());
+    for (std::size_t ifreq = 0; ifreq != omega.size(); ++ifreq)
+        for (int mu = 0; mu != 2; ++mu)
+            for (int alpha = 0; alpha != 3; ++alpha)
+                assert_complex_close(wing_mu_after[ifreq](mu, alpha),
+                                     wing_mu_before[ifreq](mu, alpha), 1.0e-14);
+    assert(df.get_static_intraband_chi0v_wing().size() == 1);
+    assert(std::isfinite(df.get_static_intraband_screening_wavevector_squared()) &&
+           df.get_static_intraband_screening_wavevector_squared() > 0.0);
+
+    // Exercise the dynamic ifreq=1 ABF-space rewrite with the preserved wing_mu.
+    ArrayDesc desc_y(blacs_h), desc_wing(blacs_h), desc_small(blacs_h), desc_cart(blacs_h);
+    desc_y.init_square_blk(2, 1, 0, 0);
+    desc_wing.init_square_blk(2, 3, 0, 0);
+    desc_small.init_square_blk(1, 1, 0, 0);
+    desc_cart.init_square_blk(3, 3, 0, 0);
+    auto complement = init_local_mat<std::complex<double>>(desc_y, MAJOR::COL);
+    if (desc_y.indx_g2l_r(1) >= 0 && desc_y.indx_g2l_c(0) >= 0)
+        complement(desc_y.indx_g2l_r(1), desc_y.indx_g2l_c(0)) = 1.0;
+    auto weighted_wing = init_local_mat<std::complex<double>>(desc_wing, MAJOR::COL);
+    for (int mu = 0; mu != 2; ++mu)
+        for (int alpha = 0; alpha != 3; ++alpha)
+        {
+            const int r = desc_wing.indx_g2l_r(mu);
+            const int c = desc_wing.indx_g2l_c(alpha);
+            if (r >= 0 && c >= 0) weighted_wing(r, c) = wing_mu_after.at(1)(mu, alpha);
+        }
+    auto make_eps = [&]()
+    {
+        auto mat = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+        for (int i = 0; i != 2; ++i)
+        {
+            const int r = desc_coulomb.indx_g2l_r(i);
+            const int c = desc_coulomb.indx_g2l_c(i);
+            if (r >= 0 && c >= 0) mat(r, c) = (i == 0 ? 1.0 : 1.25);
+        }
+        return mat;
+    };
+    auto eps_with_wing = make_eps();
+    auto eps_zero_wing = make_eps();
+    const auto buf_size = [](const ArrayDesc &d)
+    {
+        return std::max<std::size_t>(
+            1, static_cast<std::size_t>(d.lld()) * static_cast<std::size_t>(d.n_loc()));
+    };
+    auto factor = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    std::vector<std::complex<double>> scratch(
+        std::max<std::size_t>({buf_size(desc_coulomb), buf_size(desc_y), buf_size(desc_wing)}),
+        {0.0, 0.0});
+    std::vector<std::complex<double>> small_mat(
+        std::max<std::size_t>(buf_size(desc_small), buf_size(desc_cart)), {0.0, 0.0});
+    auto zero_wing = init_local_mat<std::complex<double>>(desc_wing, MAJOR::COL);
+    df.rewrite_eps_abf_space(eps_with_wing.ptr(), factor.ptr(), scratch.data(), small_mat.data(),
+                             complement.ptr(), weighted_wing.ptr(), 1, desc_coulomb, desc_y,
+                             desc_wing, desc_small, desc_cart);
+    df.rewrite_eps_abf_space(eps_zero_wing.ptr(), factor.ptr(), scratch.data(), small_mat.data(),
+                             complement.ptr(), zero_wing.ptr(), 1, desc_coulomb, desc_y,
+                             desc_wing, desc_small, desc_cart);
+    double max_wing_effect = 0.0;
+    for (int i = 0; i != desc_coulomb.m_loc(); ++i)
+        for (int j = 0; j != desc_coulomb.n_loc(); ++j)
+        {
+            assert(std::isfinite(eps_with_wing(i, j).real()) &&
+                   std::isfinite(eps_with_wing(i, j).imag()));
+            max_wing_effect = std::max(max_wing_effect,
+                                       std::abs(eps_with_wing(i, j) - eps_zero_wing(i, j)));
+        }
+    MPI_Allreduce(MPI_IN_PLACE, &max_wing_effect, 1, MPI_DOUBLE, MPI_MAX,
+                  librpa_int::global::mpi_comm_global_h.comm);
+    assert(max_wing_effect > 1.0e-5);
+#else
+    (void)blacs_h;
+#endif
+}
+
 void compare_local_blacs_matrices(
     const std::pair<ArrayDesc, matrix_m<std::complex<double>>> &actual,
     const std::pair<ArrayDesc, matrix_m<std::complex<double>>> &expected,
@@ -3581,6 +4953,103 @@ void test_head_initialization_does_not_require_coulomb_diagonalization(
     df.init(0.0, empty_vq);
     df.cal_head();
     assert(df.get_head_vec().size() == 1);
+}
+
+void test_finite_temperature_dynamic_intraband_head_is_velocity_weighted(
+    const BlacsCtxtHandler &blacs_h)
+{
+    constexpr double kbt = 0.25;
+    MeanField mf(1, 1, 1, 1);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = 0.0;
+    mf.get_weight()[0](0, 0) = 1.0;
+    mf.set_fermi_dirac_reference(
+        librpa_int::make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.0e-12));
+
+    librpa_int::velocity_matrix_t velocity;
+    librpa_int::initialize_velocity_matrix(velocity, 1, 1, 1);
+    const std::array<double, 3> diagonal_velocity{1.0, 2.0, 3.0};
+    for (int alpha = 0; alpha != 3; ++alpha)
+        velocity[0][0][alpha](0, 0) = diagonal_velocity[alpha];
+
+    AtomicBasis basis_wfc({1});
+    AtomicBasis basis_abf({1});
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1.0, 0.0, 0.0,
+                    0.0, 1.0, 0.0,
+                    0.0, 0.0, 1.0});
+    const std::vector<Vector3_Order<double>> kfrac{{0.0, 0.0, 0.0}};
+    const std::vector<double> omega{0.0, 0.5, 1.0};
+    const atpair_k_cplx_mat_t empty_vq;
+
+    diele_func df(mf, velocity, kfrac, basis_wfc, basis_abf, omega, 1, 1, 1, 1, pbc,
+                  librpa_int::global::mpi_comm_global_h, blacs_h);
+    df.init(0.0, empty_vq);
+    df.cal_head();
+
+    const auto static_chi0v_head = df.get_rpa_chi0v_head(0);
+    for (int alpha = 0; alpha != 3; ++alpha)
+        for (int beta = 0; beta != 3; ++beta)
+            assert_complex_close(static_chi0v_head(alpha, beta), 0.0, 1.0e-12);
+    require_double_close(df.get_static_intraband_screening_wavevector_squared(),
+                         8.0 * librpa_int::PI * (1.0 / (4.0 * kbt)), 1.0e-12);
+
+    for (std::size_t ifreq = 1; ifreq != omega.size(); ++ifreq)
+    {
+        const auto chi0v_head = df.get_rpa_chi0v_head(static_cast<int>(ifreq));
+        for (int alpha = 0; alpha != 3; ++alpha)
+        {
+            for (int beta = 0; beta != 3; ++beta)
+            {
+                const double minus_fd_derivative = 1.0 / (4.0 * kbt);
+                const double expected = -4.0 * librpa_int::TWO_PI
+                                        * minus_fd_derivative
+                                        * diagonal_velocity[alpha]
+                                        * diagonal_velocity[beta]
+                                        / (omega[ifreq] * omega[ifreq]);
+                assert_complex_close(chi0v_head(alpha, beta), expected, 1.0e-12);
+            }
+        }
+    }
+}
+
+void test_strict_2d_gamma_quadrature_is_ready_after_wing_initialization(
+    const BlacsCtxtHandler &blacs_h)
+{
+    MeanField mf(1, 1, 2, 1);
+    librpa_int::velocity_matrix_t velocity;
+    librpa_int::initialize_velocity_matrix(velocity, 1, 1, 2);
+    AtomicBasis basis_wfc({1});
+    AtomicBasis basis_abf({1});
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 8.0});
+    const std::vector<double> kvecs{0.0,
+                                    0.0,
+                                    0.0,
+                                    0.0,
+                                    librpa_int::PI,
+                                    0.0,
+                                    librpa_int::PI,
+                                    0.0,
+                                    0.0,
+                                    librpa_int::PI,
+                                    librpa_int::PI,
+                                    0.0};
+    pbc.set_kgrids_kvec(2, 2, 1, kvecs);
+    const std::vector<Vector3_Order<double>> kfrac{{0.0, 0.0, 0.0}};
+    const std::vector<double> omega{0.5};
+    const atpair_k_cplx_mat_t empty_vq;
+
+    diele_func df(mf, velocity, kfrac, basis_wfc, basis_abf, omega, 1, 2, 1, 1, pbc,
+                  librpa_int::global::mpi_comm_global_h, blacs_h);
+    df.configure_strict_2d_coulomb_head(true, librpa_int::TWO_PI);
+    assert(df.use_2d_dielectric);
+    require_double_close(df.get_strict_2d_sheet_to_raw_scale(), 1.0, 1e-14);
+    df.init_wing(0.0, empty_vq);
+
+    const double average = df.get_strict_2d_bare_coulomb_gamma_average();
+    assert(std::isfinite(average));
+    assert(average > 0.0);
 }
 
 // Dense old Coulomb-basis averaged inverse dielectric reference. sqrt(V) is an
@@ -5492,6 +6961,70 @@ void test_native_optical_uses_handler_communicator()
 }
 #endif
 
+void test_metallic_static_intraband_wing_satisfies_cauchy_schwarz(const BlacsCtxtHandler &blacs_h)
+{
+#ifdef LIBRPA_USE_LIBRI
+    constexpr double kbt = 0.25;
+    MeanField mf(1, 1, 1, 1);
+    mf.get_efermi() = 0.0;
+    mf.get_eigenvals()[0](0, 0) = 0.0;
+    mf.get_weight()[0](0, 0) = 1.0;
+    mf.set_fermi_dirac_reference(librpa_int::make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.0e-12));
+    auto &wfc = mf.get_eigenvectors()[0][0][0];
+    wfc.create(1, 1);
+    wfc(0, 0) = 1.0;
+
+    librpa_int::velocity_matrix_t velocity;
+    librpa_int::initialize_velocity_matrix(velocity, 1, 1, 1);
+    AtomicBasis basis_wfc({1});
+    AtomicBasis basis_abf({2});
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0});
+    pbc.set_kgrids_kvec(1, 1, 1, {0.0, 0.0, 0.0});
+    const std::vector<Vector3_Order<double>> kfrac{{0.0, 0.0, 0.0}};
+    const std::vector<double> omega{0.0, 0.5};
+    const atpair_k_cplx_mat_t empty_vq;
+    librpa_int::Cs_LRI coefficients;
+    coefficients.use_libri = true;
+    if (librpa_int::global::mpi_comm_global_h.is_root())
+        coefficients.data_libri[0][{0, {0, 0, 0}}] = make_two_auxiliary_value_tensor(1.0, 0.5);
+
+    diele_func df(mf, velocity, kfrac, basis_wfc, basis_abf, omega, 1, 1, 1, 2, pbc,
+                  librpa_int::global::mpi_comm_global_h, blacs_h);
+    df.init(0.0, empty_vq);
+    df.cal_head();
+    df.cal_wing(coefficients, 0.0, empty_vq);
+
+    ArrayDesc desc_coulomb(blacs_h);
+    desc_coulomb.init_square_blk(2, 2, 0, 0);
+    auto identity_sqrt_coulomb = init_local_mat<std::complex<double>>(desc_coulomb, MAJOR::COL);
+    for (int i = 0; i != 2; ++i)
+    {
+        const int iloc = desc_coulomb.indx_g2l_r(i);
+        const int jloc = desc_coulomb.indx_g2l_c(i);
+        if (iloc >= 0 && jloc >= 0) identity_sqrt_coulomb(iloc, jloc) = 1.0;
+    }
+    df.wing_mu_to_lambda(identity_sqrt_coulomb, desc_coulomb, 2);
+
+    const auto &static_wing = df.get_static_intraband_chi0v_wing();
+    assert(static_wing.size() == 1);
+    const double kappa_sq = df.get_static_intraband_screening_wavevector_squared();
+    // Single state at Fermi level with spin_prefactor = 2, -f'(0) = 1/(4*kbt) = 1,
+    // and regular transformed diagonal vertex a_lambda = 2.0 * 0.5 = 1.0:
+    // B = 1 - chi0v_body_intra = 1 + g_s * (-f') * |a_lambda|^2 = 3.0.
+    // Exact Cauchy-Schwarz Schur complement is kappa_sq / B > 0.
+    const double spin_times_minus_df = 2.0 / (4.0 * kbt);
+    const double regular_vertex = 1.0;
+    const double body_static = 1.0 + spin_times_minus_df * regular_vertex * regular_vertex;
+    const double schur_qminus2 = kappa_sq - std::norm(static_wing[0]) / body_static;
+    assert(schur_qminus2 > 0.0);
+    require_double_close(schur_qminus2, kappa_sq / body_static, 1.0e-12);
+#else
+    (void)blacs_h;
+#endif
+}
+
+
 int main(int argc, char *argv[])
 {
     int provided = 0;
@@ -5528,6 +7061,19 @@ int main(int argc, char *argv[])
         test_native_optical_uses_handler_communicator();
 #endif
         test_headwing_body_inverse_uses_identity_solve(blacs_h);
+        const bool metallic_static_gw_only =
+            argc == 2 && std::string(argv[1]) == "metallic-static-gw";
+        if (metallic_static_gw_only)
+        {
+            test_metallic_static_3d_converts_internal_reciprocal_units();
+            test_metallic_static_3d_inverse_weights_recover_head_only_wc();
+            test_metallic_static_gw_routes_only_static_gamma_through_complete_wc_average();
+            test_metallic_static_2d_wc_blocks_match_dense_finite_q_inverse();
+            test_complete_gamma_basis_bridge_with_mixed_charge_channel(blacs_h);
+        test_finite_temperature_static_metallic_gw_gamma_path(blacs_h);
+        test_finite_temperature_3d_gw_preserves_wing_mu_after_projection(blacs_h);
+            goto tests_complete;
+        }
         test_replace_rpa_response_headwing_replaces_only_singular_channels(blacs_h);
         test_gamma_head_rank_one_matches_coulomb_basis_overwrite(blacs_h);
         test_gamma_head_rank_one_handles_empty_local_blocks(blacs_h);
@@ -5547,14 +7093,24 @@ int main(int argc, char *argv[])
         test_strict_2d_radial_log_integral_matches_numeric_quadrature();
         test_strict_2d_radial_log_integral_is_stable_at_zero_and_small_a();
         test_strict_2d_rpa_trace_log_average_matches_dense_radial_quadrature();
+        test_static_intraband_auxiliary_response_is_complete_outer_product();
+        test_finite_temperature_static_metallic_2d_radial_weights();
+        test_metallic_static_3d_head_only_radial_integrals_match_direct_quadrature();
+        test_metallic_static_3d_converts_internal_reciprocal_units();
+        test_metallic_static_3d_inverse_weights_recover_head_only_wc();
+        test_metallic_static_3d_head_only_cell_average_handles_anisotropic_shape();
+        test_metallic_static_3d_rpa_trace_log_reduces_to_head_only_integral();
+        test_metallic_static_3d_rpa_trace_log_matches_direct_radial_quadrature();
         test_strict_2d_inverse_head_average_has_linear_q_screening();
         test_strict_2d_schur_coefficient_removes_identity();
         test_strict_2d_screening_denominator_must_stay_on_physical_branch();
         test_strict_2d_gw_uses_full_coulomb_at_all_q();
         test_strict_2d_gw_routes_gamma_through_complete_wc_average();
+        test_metallic_static_gw_routes_only_static_gamma_through_complete_wc_average();
         test_strict_2d_gw_fails_closed_for_incomplete_runtime_configuration();
         test_strict_2d_pw_wc_transforms_to_auxiliary_coulomb_basis();
         test_strict_2d_wc_blocks_match_dense_finite_q_inverse();
+        test_metallic_static_2d_wc_blocks_match_dense_finite_q_inverse();
         test_strict_2d_wc_cell_average_matches_anisotropic_radial_quadrature();
         test_strict_2d_wc_cell_average_matches_cartesian_voronoi_subgrid();
         test_strict_2d_wc_blocks_have_finite_small_q_limits();
@@ -5570,6 +7126,8 @@ int main(int argc, char *argv[])
         test_headwing_symmetry_fourier_target_ids_are_deterministic();
         test_headwing_ijk_redistribution_is_owner_group_local();
         test_accumulate_wing_mu_for_pair_matches_original_formula();
+        test_fd_wing_time_reversal_pair_and_degenerate_cancellation();
+        test_dynamic_intraband_wing_has_inverse_frequency_and_imaginary_phase();
         test_headwing_wfc_restore_applies_atom_permutation();
         test_headwing_wfc_restore_applies_time_reversal();
         test_headwing_velocity_restore_uses_inverse_spatial_route();
@@ -5588,6 +7146,15 @@ int main(int argc, char *argv[])
         test_complex_soc_bubble_matches_lindhard();
 #endif
         test_head_initialization_does_not_require_coulomb_diagonalization(blacs_h);
+        test_finite_temperature_dynamic_intraband_head_is_velocity_weighted(blacs_h);
+        test_finite_temperature_dynamic_intraband_wing_uses_diagonal_lri_vertex(blacs_h);
+        test_fd_degenerate_headwing_is_basis_invariant(blacs_h);
+        test_finite_temperature_static_metallic_rpa_gamma_path(blacs_h);
+        test_complete_gamma_basis_bridge_with_mixed_charge_channel(blacs_h);
+        test_finite_temperature_static_metallic_gw_gamma_path(blacs_h);
+        test_finite_temperature_3d_gw_preserves_wing_mu_after_projection(blacs_h);
+        test_metallic_static_intraband_wing_satisfies_cauchy_schwarz(blacs_h);
+        test_strict_2d_gamma_quadrature_is_ready_after_wing_initialization(blacs_h);
         test_spacetime_fourier_phases_form_k_minus_q_convolution();
         test_bn_qstar_wq_to_wr_matches_explicit_full_bz_on_odd_and_even_meshes();
         test_bn_qstar_wq_to_wr_without_rspace_sector_matches_explicit_full_bz();
@@ -5601,6 +7168,7 @@ int main(int argc, char *argv[])
         test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h);
         test_gamma_only_dense_wq_fourier_weight_scales_as_inverse_bvk_cells();
         test_abf_space_wing_rewrite_matches_coulomb_basis(blacs_h);
+    tests_complete:;
     }
 
     librpa_int::global::finalize_global_io();

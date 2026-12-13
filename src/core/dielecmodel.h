@@ -56,6 +56,16 @@ struct DoubleHavriliakNegami
 std::vector<double> interpolate_dielec_func(int option, const std::vector<double> &frequencies_in,
                                             const std::vector<double> &df_in,
                                             const std::vector<double> &frequencies_target);
+std::string strict_2d_omega0_diagnostic_directory(const char *value);
+struct Strict2dOmega0OverrideDirectories
+{
+    std::string coulomb_basis;
+    std::string auxiliary_basis;
+};
+Strict2dOmega0OverrideDirectories strict_2d_omega0_override_directories(
+    const char *coulomb_basis, const char *auxiliary_basis);
+std::vector<std::complex<double>> read_strict_2d_omega0_override_binary(
+    const std::string &path, int expected_dimension);
 
 struct RpaHeadwingSettings
 {
@@ -96,6 +106,80 @@ void accumulate_wing_mu_for_pair(const std::vector<double> &omega,
                                  const std::complex<double> &c_mn, double egap, double factor1,
                                  double factor2, std::complex<double> *wing_mu_for_mu,
                                  std::complex<double> *wing_mu_iomega0_for_mu = nullptr);
+void accumulate_dynamic_intraband_wing_for_state(
+    const std::vector<double> &omega,
+    const std::array<std::complex<double>, 3> &diagonal_velocity,
+    std::complex<double> diagonal_auxiliary_vertex, double minus_fermi_dirac_derivative,
+    double kpoint_weight, std::complex<double> *wing_mu_for_mu);
+void accumulate_static_intraband_auxiliary_response(
+    const std::vector<std::complex<double>> &density_vertices,
+    double minus_fermi_dirac_derivative, double kpoint_weight,
+    ComplexMatrix &static_response);
+double metallic_static_3d_head_only_rpa_radial_integral(double screening_wavevector_squared,
+                                                         double qmax);
+double metallic_static_3d_head_only_wc_radial_integral(double screening_wavevector_squared,
+                                                        double qmax);
+double metallic_static_3d_head_only_rpa_cell_average(
+    double screening_wavevector_squared, const std::vector<double> &angular_weights,
+    const std::vector<double> &qmax, double gamma_cell_volume);
+double metallic_static_3d_head_only_wc_cell_average(
+    double screening_wavevector_squared, const std::vector<double> &angular_weights,
+    const std::vector<double> &qmax, double gamma_cell_volume);
+double metallic_static_3d_physical_q(double internal_q);
+double metallic_static_3d_physical_gamma_cell_volume(double internal_volume);
+struct MetallicStatic3dInverseWeights
+{
+    std::complex<double> inverse_q2 = 0.0;
+    std::array<std::complex<double>, 3> inverse_q1{};
+    matrix_m<std::complex<double>> inverse_regular{3, 3, MAJOR::COL};
+    double bare_qminus2 = 0.0;
+    double volume = 0.0;
+};
+MetallicStatic3dInverseWeights compute_metallic_static_3d_inverse_weights(
+    const matrix_m<std::complex<double>> &regular_schur, std::complex<double> schur_qminus2,
+    const std::array<std::complex<double>, 3> &schur_qminus1, const std::vector<double> &qx,
+    const std::vector<double> &qy, const std::vector<double> &qz,
+    const std::vector<double> &angular_weights, const std::vector<double> &qmax,
+    double gamma_cell_volume, int radial_order = 48);
+std::complex<double> compute_metallic_static_3d_rpa_trace_log_average(
+    const matrix_m<std::complex<double>> &regular_chi0v_head,
+    const matrix_m<std::complex<double>> &regular_schur,
+    std::complex<double> trace_body, std::complex<double> logdet_body,
+    double screening_wavevector_squared, std::complex<double> schur_qminus2,
+    const std::array<std::complex<double>, 3> &schur_qminus1,
+    const std::vector<double> &qx, const std::vector<double> &qy,
+    const std::vector<double> &qz, const std::vector<double> &angular_weights,
+    const std::vector<double> &qmax, double gamma_cell_volume, int radial_order = 48);
+struct MetallicStatic2dInverseWeights
+{
+    std::complex<double> inverse_q1 = 0.0;
+    std::array<std::complex<double>, 3> inverse_q2{};
+    matrix_m<std::complex<double>> inverse_q3{3, 3, MAJOR::COL};
+    double bare_qminus1 = 0.0;
+    double volume = 0.0;
+};
+MetallicStatic2dInverseWeights compute_metallic_static_2d_inverse_weights(
+    const matrix_m<std::complex<double>> &regular_schur, std::complex<double> schur_qminus1,
+    std::complex<double> schur_q0_constant,
+    const std::array<std::complex<double>, 3> &schur_q0, const std::vector<double> &qx,
+    const std::vector<double> &qy, const std::vector<double> &angular_weights,
+    const std::vector<double> &qmax, double gamma_cell_area, int radial_order = 48);
+matrix_m<std::complex<double>> metallic_static_2d_wc_blocks_at_q(
+    const matrix_m<std::complex<double>> &body_inv,
+    const matrix_m<std::complex<double>> &static_intraband_wing,
+    const matrix_m<std::complex<double>> &bw_cart,
+    const matrix_m<std::complex<double>> &wb_cart,
+    const matrix_m<std::complex<double>> &regular_schur,
+    std::complex<double> kappa1_lambda, double qhat_x, double qhat_y, double q_physical);
+std::complex<double> compute_metallic_static_2d_rpa_trace_log_average(
+    const matrix_m<std::complex<double>> &regular_chi0v_head,
+    const matrix_m<std::complex<double>> &regular_schur, std::complex<double> trace_body,
+    std::complex<double> logdet_body, double screening_coefficient,
+    std::complex<double> schur_qminus1, std::complex<double> schur_q0_constant,
+    const std::array<std::complex<double>, 3> &schur_q0,
+    const std::vector<double> &qx, const std::vector<double> &qy,
+    const std::vector<double> &angular_weights, const std::vector<double> &qmax,
+    double gamma_cell_area, int radial_order = 48);
 std::vector<int> headwing_local_kpoints(int n_kpoints,
                                         const KPointBlacsParallelContext *kblacs_ctxt);
 ComplexMatrix rotate_headwing_wfc_to_kstar_member(
@@ -215,6 +299,15 @@ private:
     matrix_m<std::complex<double>> body_inv;
     // ( i:3, j:3 )
     matrix_m<std::complex<double>> Lind;
+    std::vector<matrix_m<std::complex<double>>> strict_2d_lind_by_freq;
+    // The static metallic 2D Gamma route is also used to build a finite-q
+    // diagnostic reference.  Keep its regular blocks in the same Coulomb
+    // eigenbasis and distribution as the production Gamma calculation.
+    int strict_2d_metallic_static_ifreq_ = -1;
+    matrix_m<std::complex<double>> strict_2d_metallic_static_body_inv_;
+    matrix_m<std::complex<double>> strict_2d_metallic_static_bw_;
+    matrix_m<std::complex<double>> strict_2d_metallic_static_wb_;
+    matrix_m<std::complex<double>> strict_2d_metallic_static_regular_coulomb_basis_;
     // ( i:n_lambda, j:3 )
     matrix_m<std::complex<double>> bw;
     // ( i:3, j:n_lambda )
@@ -262,6 +355,13 @@ private:
     std::vector<Vector3_Order<double>> g_enclosing_gamma;
     std::vector<double> q_gamma;
     double vol_gamma = 0.0;
+    double static_intraband_screening_wavevector_squared_ = 0.0;
+    std::vector<std::complex<double>> static_intraband_chi0v_wing_mu_;
+    std::vector<std::complex<double>> static_intraband_chi0v_wing_;
+    // Explicit f' body constructed only for the opt-in 2D static-response audit.
+    // The production path continues to use the GG body without modification.
+    std::vector<std::complex<double>> static_intraband_chi0_mu_body_audit_;
+    std::vector<std::complex<double>> static_intraband_chi0v_body_audit_;
     double strict_2d_pw_to_auxiliary_scale_ = 0.0;
     matrix_m<std::complex<double>> last_strict_2d_lind_;
 
@@ -279,6 +379,20 @@ public:
                                           double auxiliary_monopole_norm_squared);
     bool strict_2d_coulomb_head_configured() const noexcept;
     double get_strict_2d_pw_to_auxiliary_scale() const;
+    double get_strict_2d_sheet_to_raw_scale() const;
+    double get_strict_2d_bare_coulomb_gamma_average() const;
+    double get_static_intraband_screening_wavevector_squared() const
+    {
+        return static_intraband_screening_wavevector_squared_;
+    }
+    const std::vector<std::complex<double>> &get_static_intraband_chi0v_wing_mu() const
+    {
+        return static_intraband_chi0v_wing_mu_;
+    }
+    const std::vector<std::complex<double>> &get_static_intraband_chi0v_wing() const
+    {
+        return static_intraband_chi0v_wing_;
+    }
 
     // Symmetry-aware head/wing switches. When use_symmetry is true and the
     // input symmetry context can restore the BZ from the IBZ k-grid, cal_head
@@ -468,6 +582,8 @@ public:
     ArrayDesc get_body_inv(matrix_m<std::complex<double>> &chi0_block,
                            ArrayDesc &desc_nabf_nabf_opt, const BlacsCtxtHandler *execution_grid = nullptr);
     void construct_L(const int ifreq, ArrayDesc &desc_body, const BlacsCtxtHandler *execution_grid = nullptr);
+    void construct_rpa_trace_log_schur(const int ifreq, ArrayDesc &desc_body,
+                                       int wing_row_offset = 0);
 
     // Lebedev-Laikov quadrature
     void get_Leb_points();
@@ -499,6 +615,23 @@ public:
     std::complex<double> compute_rpa_trace_log_average(
         matrix_m<std::complex<double>> &response_block, const int ifreq, ArrayDesc &desc_response,
         const RpaHeadwingSettings &settings);
+    bool is_metallic_static_frequency(int ifreq) const;
+    bool is_metallic_static_2d_frequency(int ifreq) const;
+    void rewrite_metallic_static_wc(
+        matrix_m<std::complex<double>> &epsilon_block, int ifreq,
+        ArrayDesc &desc_nabf_nabf_opt,
+        const matrix_m<std::complex<double>> &projected_coulomb_sqrt);
+    void rewrite_metallic_static_3d_wc(
+        matrix_m<std::complex<double>> &epsilon_block, int ifreq, ArrayDesc &desc_nabf_nabf_opt,
+        const matrix_m<std::complex<double>> &projected_coulomb_sqrt);
+    void rewrite_metallic_static_2d_wc(
+        matrix_m<std::complex<double>> &epsilon_block, int ifreq,
+        ArrayDesc &desc_nabf_nabf_opt,
+        const matrix_m<std::complex<double>> &regular_coulomb_basis);
+    void rewrite_metallic_static_2d_wc_at_q(
+        matrix_m<std::complex<double>> &wc_coulomb_basis, int ifreq,
+        ArrayDesc &desc_nabf_nabf_opt, double qhat_x, double qhat_y,
+        double q_physical) const;
     void rewrite_rpa_response(matrix_m<std::complex<double>> &eps_minus_identity_block,
                               const int ifreq, ArrayDesc &desc_nabf_nabf_opt);
 
@@ -540,6 +673,9 @@ matrix_m<std::complex<double>> strict_2d_average_wc_coulomb_basis(
     const matrix_m<std::complex<double>> &regular_body_sqrt, const std::vector<double> &qx,
     const std::vector<double> &qy, const std::vector<double> &weights,
     const std::vector<double> &qmax, double gamma_area);
+double strict_2d_bare_coulomb_gamma_average(const std::vector<double> &weights,
+                                            const std::vector<double> &qmax,
+                                            double gamma_area);
 struct Strict2dCoulombHeadNormalization
 {
     double inplane_area_bohr2 = 0.0;

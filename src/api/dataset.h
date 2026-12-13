@@ -16,6 +16,7 @@
 #include "../core/pbc.h"
 #include "../core/ri.h"
 #include "../core/timefreq.h"
+#include "../core/thermal_gw_transform.h"
 #include "../math/matrix_m.h"
 #include "../math/symmetry.h"
 #include "../mpi/base_blacs.h"
@@ -24,6 +25,27 @@
 
 namespace librpa_int
 {
+
+struct ExternalThermalTimeGrid
+{
+    double beta_ha_inv = 0.0;
+    double wmax_ha = 0.0;
+    double rpa_wmax_ha = 0.0;
+    double tolerance = 0.0;
+    std::vector<double> times;
+    std::vector<int> frequency_indices;
+    std::vector<double> correlation_weights;
+    ComplexMatrix transform;
+};
+
+struct ExternalThermalGWGrid
+{
+    double g_wmax_ha;
+    double w_wmax_ha;
+    double sigma_wmax_ha;
+    double tolerance;
+    ThermalGWTransform transform;
+};
 
 /*!
  * Core object to hold runtime environment, input and output data
@@ -108,6 +130,8 @@ public:
     // Input data.
     //! Mean-field starting point
     MeanField mf;
+    //! Whether occupation/eigenvalue data have been supplied after dimensions.
+    bool is_scf_eigocc_set;
     //! Velocity/momentum matrix input.
     //! Currently consumed by analytic head/wing construction.
     //! File readers may convert producer-specific momentum/velocity files before
@@ -131,6 +155,10 @@ public:
     bool is_band_calc_done;
     //! Time-frequency grids
     TFGrids tfg;
+    //! Optional external input retained across calculation-grid initialization.
+    std::unique_ptr<ExternalThermalTimeGrid> external_thermal_time_grid;
+    //! Independent owned GW input; never changes the response/RPA grid.
+    std::unique_ptr<ExternalThermalGWGrid> external_thermal_gw_grid;
     //! Real-space RI coefficient tensors (local RI)
     Cs_LRI cs_data;
     //! Real-space RI coefficient tensors (local RI) of shrinked auxiliary basis
@@ -151,6 +179,13 @@ public:
     // Only used for head correction of GW calculation
     std::vector<double> epsmacs_imagfreq;
     std::vector<double> omegas_imagfreq;
+
+    // Reader-v1 strict-2D auxiliary normalization retained across the
+    // finite-temperature head/wing cache rebuild.  The driver reads this
+    // metadata from the input directory; initialize_ds_headwing() may reset
+    // p_headwing when the FD reference is active and must be able to restore
+    // the same normalization on the replacement object.
+    double strict_2d_auxiliary_monopole_norm_squared = 0.0;
 
     std::unique_ptr<diele_func> p_headwing;
 

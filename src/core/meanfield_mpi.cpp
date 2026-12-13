@@ -877,6 +877,11 @@ std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>> get_gf_cplx_imagti
 
     const int n_aos = mf.get_n_aos();
     const size_t size = n_aos * n_aos;
+    const bool use_tetrahedron_transform = tetrahedron_source_g_requested();
+    std::map<Vector3_Order<int>, std::vector<std::complex<double>>> tetra_weights;
+    if (use_tetrahedron_transform)
+        for (const auto& R : Rs)
+            tetra_weights.emplace(R, build_tetrahedron_fourier_weights(kfrac_list, R));
 
     const auto iks_local = mf.get_iks_local();
     // global::ofs_myid << "iks_local " << iks_local << std::endl;
@@ -918,8 +923,18 @@ std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>> get_gf_cplx_imagti
                 {
                     const auto R_this = Rs_all.data() + pid * nR_max * 3 + iR * 3;
                     const auto &kf = kfrac_list[iks_local[ik]];
-                    auto ang = - (kf.x * R_this[0] + kf.y * R_this[1] + kf.z * R_this[2]) * TWO_PI;
-                    transmat(ik, iR) = cplxdb{cos(ang), sin(ang)};
+                    if (use_tetrahedron_transform)
+                    {
+                        const Vector3_Order<int> R{R_this[0], R_this[1], R_this[2]};
+                        transmat(ik, iR) =
+                            tetra_weights.at(R).at(iks_local[ik]) *
+                            static_cast<double>(mf.get_n_kpoints());
+                    }
+                    else
+                    {
+                        auto ang = -(kf.x * R_this[0] + kf.y * R_this[1] + kf.z * R_this[2]) * TWO_PI;
+                        transmat(ik, iR) = cplxdb{cos(ang), sin(ang)};
+                    }
                 }
             }
             rmat = 0.0;
@@ -1510,7 +1525,6 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
     Matz kmat(nk_local, n_elem, MAJOR::COL);
     global::profiler.stop("gf_workspace_init");
 
-    const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
     for (const auto tau: imagtimes)
     {
         std::map<Vector3_Order<int>, Matz> gf_tau;
@@ -1539,13 +1553,10 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
 #pragma omp parallel for schedule(static) if (n_states > 64)
             for (int ib = 0; ib != n_states; ++ib)
             {
-                const double wg_occ = mf.get_weight()[ispin](ik, ib) * scale_spin;
-                double wg_empty = 1.0 / n_kpoints - wg_occ;
-                if (wg_empty < 0.0) wg_empty = 0.0;
-                const double prefac = tau > 0 ? wg_empty : wg_occ;
-                double scale = -tau * (mf.get_eigenvals()[ispin](ik, ib) - mf.get_efermi());
-                if (scale > 0.0) scale = 0.0;
-                scales[ib] = !band_mask.empty() && !band_mask[ib] ? 0.0 : std::exp(scale) * prefac;
+                scales[ib] = !band_mask.empty() && !band_mask[ib]
+                    ? 0.0
+                    : mf.green_spectral_amplitude(
+                          ispin, ik, ib, tau, 1.0 / static_cast<double>(n_kpoints));
             }
 
             scaled_wfc_ket = C_ZERO;
@@ -1752,7 +1763,6 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
     if (nk_sum != n_kpoints)
         throw LIBRPA_RUNTIME_ERROR("k-point BLACS context has inconsistent k-point distribution");
 
-    const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
     const double full_k_count =
         static_cast<double>(symmetry_context.count_kstar_members());
     if (full_k_count <= 0.0)
@@ -1803,13 +1813,9 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
 #pragma omp parallel for schedule(static) if (n_states > 64)
                 for (int ib = 0; ib != n_states; ++ib)
                 {
-                    const double wg_occ = mf.get_weight()[ispin](ik, ib) * scale_spin;
-                    const double prefac = tau > 0.0
-                        ? std::max(0.0, kpoint_weight - wg_occ)
-                        : wg_occ;
-                    double scale = -tau * (mf.get_eigenvals()[ispin](ik, ib) - mf.get_efermi());
-                    if (scale > 0.0) scale = 0.0;
-                    scales[ib] = !band_mask.empty() && !band_mask[ib] ? 0.0 : std::exp(scale) * prefac;
+                    scales[ib] = !band_mask.empty() && !band_mask[ib]
+                        ? 0.0
+                        : mf.green_spectral_amplitude(ispin, ik, ib, tau, kpoint_weight);
                 }
 
                 scaled_wfc_ket = C_ZERO;

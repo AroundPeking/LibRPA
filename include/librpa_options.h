@@ -78,7 +78,8 @@ typedef struct
 
     //! Type of time/frequency grids.
     /*!
-     * Available driver values: `GL`, `GC-I`, `GL-II`, `minimax`, `evenspaced`, `evenspaced_tf`.
+     * Available driver values: `GL`, `GC-I`, `GL-II`, `minimax`, `evenspaced`,
+     * `evenspaced_tf`, `split-GL`, `fd_matsubara`.
      * The driver maps the unset API value to `minimax`.
      * Only `minimax` and `evenspaced_tf` have time nodes.
      * The other grids have frequency nodes only. See `chi0_method`.
@@ -92,6 +93,13 @@ typedef struct
     //! @par Default
     //! 16
     int nfreq;
+
+    //! Number of imaginary-time points for `fd_matsubara`.
+    //! Ignored by other grid types. A positive value is required for
+    //! `fd_matsubara`.
+    //! @par Default
+    //! 0
+    int ntau;
 
     /* ============================================================================= */
     /* Parameters for time and freqeuncy grids.
@@ -580,6 +588,8 @@ typedef struct
     //! restart job may differ. Legacy .dat checkpoints remain readable but are
     //! deprecated and will be removed in a future release; for them the number of
     //! ranks is still taken from the largest rank in the file names.
+    //! A finite-temperature restart also requires its independent fermionic grid and
+    //! collected SigcRF block-ownership metadata.
     //! @par Default
     //! false
     //! @par Status

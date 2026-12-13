@@ -40,6 +40,32 @@ struct DriverParams
     //! `./`
     std::string input_dir;
 
+    //! External thermal time-grid filename, relative to input_dir.
+    //! LIBRPA_THERMAL_TAU_V1 supplies nonuniform times and an integral-normalized
+    //! complex transform to consecutive bosonic frequencies. LIBRPA_THERMAL_RPA_V1
+    //! additionally supplies sparse mode indices and infinite-sum RPA weights.
+    //! Requires task=rpa, g0w0 or g0w0_band,
+    //! tfgrids_type=fd_matsubara, matching nfreq/ntau, and FD metadata.
+    //! Only the RPA format compresses dielectric inversions and the frequency sum.
+    //! @par Default
+    //! empty (disabled)
+    //! @par Status
+    //! Experimental
+    std::string fn_thermal_tau_grid;
+
+    //! External LIBRPA_THERMAL_GW_V1 operator filename, relative to input_dir.
+    //! Loads independent complex bosonic inverse and fermionic integral operators
+    //! for the experimental full-grid scalar-spin 3D finite-temperature GW route.
+    //! Requires task=rpa, g0w0 or g0w0_band, tfgrids_type=fd_matsubara, SCF eigenvalues and
+    //! an explicit FD reference. File dimensions are independent of nfreq/ntau.
+    //! Does not replace fn_thermal_tau_grid: chi/W and Sigma retain independent grids.
+    //! The GW route requires replicated full-k SCF data; EXX/response/Sigma symmetry is optional.
+    //! @par Default
+    //! empty (disabled)
+    //! @par Status
+    //! Experimental
+    std::string fn_thermal_gw_grid;
+
     //! Verbosity level for driver output.
     //!
     //! It is parsed to the global API function `set_output_level`.

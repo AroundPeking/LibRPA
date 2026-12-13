@@ -281,6 +281,13 @@ static void validate_input_parameters()
             throw std::runtime_error(
                 "A positive hartree_check_tolerance requires hartree_fn_reference");
     }
+    if (!params.fn_thermal_gw_grid.empty())
+    {
+        if (task != "rpa" && task != "g0w0" && task != "g0w0_band")
+            throw std::runtime_error("fn_thermal_gw_grid requires task=rpa, g0w0 or g0w0_band");
+        if (driver::opts.tfgrids_type != LIBRPA_TFGRID_FD_MATSUBARA)
+            throw std::runtime_error("fn_thermal_gw_grid requires tfgrids_type=fd_matsubara");
+    }
     if (params.output_gw_spec_func)
     {
         if (params.sf_omega_step <= 0.0)
@@ -483,6 +490,8 @@ void parse_inputfile_to_params(const std::string &fn)
     parser.parse_string("input_preset", driver_params.input_preset, "fhi-aims", flag);
     driver_params.apply_input_preset();
     _parse_string_post(driver_params, input_dir, check_dirpath);
+    _parse_string(driver_params, fn_thermal_tau_grid);
+    _parse_string(driver_params, fn_thermal_gw_grid);
     _parse_double(driver_params, cs_threshold);
     _parse_bool(driver_params, output_energy_qp);
     _parse_int(driver_params, i_state_low);
@@ -668,6 +677,7 @@ void parse_inputfile_to_params(const std::string &fn)
     if (opts.tfgrids_type == LIBRPA_TFGRID_UNSET)
         opts.tfgrids_type = LIBRPA_TFGRID_MINIMAX;
     _parse_int(opts, nfreq);
+    _parse_int(opts, ntau);
     _parse_double(opts, tfgrids_freq_min);
     _parse_double(opts, tfgrids_freq_interval);
     _parse_double(opts, tfgrids_freq_max);

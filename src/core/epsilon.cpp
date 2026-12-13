@@ -58,6 +58,141 @@ using std::vector;
 
 namespace librpa_int {
 
+// Prototype-only coupling-constant control for finite-temperature AC-RPA.
+// The normal production path leaves this at lambda=1.
+double rpa_lambda_from_environment()
+{
+    const char *raw = std::getenv("LIBRPA_RPA_LAMBDA");
+    if (raw == nullptr || raw[0] == '\0') return 1.0;
+
+    char *end = nullptr;
+    const double value = std::strtod(raw, &end);
+    if (end == raw || *end != '\0' || !std::isfinite(value) || value < 0.0 || value > 1.0)
+    {
+        throw LIBRPA_RUNTIME_ERROR(
+            "LIBRPA_RPA_LAMBDA must be a finite number in the interval [0, 1]");
+    }
+    return value;
+}
+
+Strict2dQshellRegion classify_strict_2d_qshell(const double q_norm, const double first_q_norm)
+{
+    if (!(first_q_norm > 0.0) || !std::isfinite(first_q_norm))
+        throw LIBRPA_RUNTIME_ERROR("strict 2D q-shell diagnostic requires positive first q");
+    if (q_norm < 0.0 || !std::isfinite(q_norm))
+        throw LIBRPA_RUNTIME_ERROR("strict 2D q-shell diagnostic encountered invalid q");
+    const double tolerance = 1.0e-8 * std::max(1.0, first_q_norm);
+    if (q_norm <= tolerance) return Strict2dQshellRegion::gamma;
+    if (std::abs(q_norm - first_q_norm) <= tolerance) return Strict2dQshellRegion::first;
+    return Strict2dQshellRegion::rest;
+}
+
+Strict2dQradialRegion classify_strict_2d_qradial(const double q_norm,
+                                                  const double first_q_norm)
+{
+    if (!(first_q_norm > 0.0) || !std::isfinite(first_q_norm))
+        throw LIBRPA_RUNTIME_ERROR("strict 2D radial-q diagnostic requires positive first q");
+    if (q_norm < 0.0 || !std::isfinite(q_norm))
+        throw LIBRPA_RUNTIME_ERROR("strict 2D radial-q diagnostic encountered invalid q");
+    const double absolute_tolerance = 1.0e-8 * std::max(1.0, first_q_norm);
+    const double first_shell_tolerance = std::max(absolute_tolerance, 5.0e-4 * first_q_norm);
+    if (q_norm <= first_q_norm + first_shell_tolerance)
+        return Strict2dQradialRegion::gamma_or_first;
+    const double ratio = q_norm / first_q_norm;
+    if (ratio <= 2.5) return Strict2dQradialRegion::near;
+    if (ratio <= 4.5) return Strict2dQradialRegion::middle;
+    return Strict2dQradialRegion::far;
+}
+
+bool strict_2d_qradial_is_corner(const double q_norm, const double first_q_norm)
+{
+    (void)classify_strict_2d_qradial(q_norm, first_q_norm);
+    return q_norm / first_q_norm > 6.5;
+}
+
+Strict2dWcBlock strict_2d_first_shell_wc_block_diagnostic(const char *value)
+{
+    if (value == nullptr || value[0] == '\0') return Strict2dWcBlock::full;
+    const std::string mode(value);
+    if (mode == "head") return Strict2dWcBlock::head;
+    if (mode == "wing") return Strict2dWcBlock::wing;
+    if (mode == "body") return Strict2dWcBlock::body;
+    throw std::invalid_argument(
+        "LIBRPA_STRICT2D_FIRST_SHELL_WC_BLOCK_DIAG must be head, wing, or body");
+}
+
+bool strict_2d_wc_block_keeps(const Strict2dWcBlock block, const int row, const int column,
+                              const int head_index)
+{
+    if (row < 0 || column < 0 || head_index < 0)
+        throw std::invalid_argument("strict 2D Wc block indices must be nonnegative");
+    const bool row_is_head = row == head_index;
+    const bool column_is_head = column == head_index;
+    switch (block)
+    {
+        case Strict2dWcBlock::full: return true;
+        case Strict2dWcBlock::head: return row_is_head && column_is_head;
+        case Strict2dWcBlock::wing: return row_is_head != column_is_head;
+        case Strict2dWcBlock::body: return !row_is_head && !column_is_head;
+    }
+    throw std::invalid_argument("unknown strict 2D Wc block diagnostic mode");
+}
+
+Vector3_Order<double> strict_2d_minimum_image_q(const PeriodicBoundaryData &pbc,
+                                                const Vector3_Order<double> &q)
+{
+    const Vector3_Order<double> qfrac{pbc.latvec * q};
+    const int center_x = static_cast<int>(std::llround(qfrac.x));
+    const int center_y = static_cast<int>(std::llround(qfrac.y));
+    Vector3_Order<double> minimum_q = q;
+    double minimum_norm = std::hypot(q.x, q.y);
+    for (int ix = center_x - 1; ix <= center_x + 1; ++ix)
+        for (int iy = center_y - 1; iy <= center_y + 1; ++iy)
+        {
+            const Vector3_Order<double> candidate_frac{qfrac.x - ix, qfrac.y - iy, qfrac.z};
+            const Vector3_Order<double> candidate{candidate_frac * pbc.G};
+            const double candidate_norm = std::hypot(candidate.x, candidate.y);
+            if (candidate_norm < minimum_norm)
+            {
+                minimum_q = candidate;
+                minimum_norm = candidate_norm;
+            }
+        }
+    return minimum_q;
+}
+
+bool strict_2d_alpha_wc_diagnostic_requested(const char *value)
+{
+    if (value == nullptr || value[0] == '\0') return false;
+    if (std::string(value) == "0.25") return true;
+    throw std::invalid_argument(
+        "LIBRPA_STRICT2D_ALPHA_WC_DIAG only accepts the fixed reference 0.25");
+}
+
+bool strict_2d_first_shell_analytic_wc_diagnostic_requested(const char *value)
+{
+    if (value == nullptr || value[0] == '\0') return false;
+    if (std::string(value) == "enabled") return true;
+    throw std::invalid_argument(
+        "LIBRPA_STRICT2D_FIRST_SHELL_ANALYTIC_WC_DIAG only accepts enabled");
+}
+
+bool disable_chi0_qspace_symmetry_diagnostic_requested(const char *value)
+{
+    if (value == nullptr || value[0] == '\0') return false;
+    if (std::string(value) == "enabled") return true;
+    throw std::invalid_argument(
+        "LIBRPA_DISABLE_CHI0_QSPACE_SYMMETRY_DIAG only accepts enabled");
+}
+
+bool strict_2d_should_dump_finite_q_matrix(const int iq, const int ifreq,
+                                           const bool gamma_point, const int maximum_iq)
+{
+    if (maximum_iq < 1)
+        throw std::invalid_argument("strict 2D finite-q matrix dump requires maximum_iq >= 1");
+    return !gamma_point && ifreq == 0 && iq >= 1 && iq <= maximum_iq;
+}
+
 bool strict_2d_complete_wc_requested(const bool replace_w_head, const int option_dielect_func,
                                      const bool use_2d_dielectric)
 {
@@ -78,6 +213,75 @@ void validate_strict_2d_complete_wc_runtime(const bool strict_2d_requested,
             "use the standalone reader-v1 driver");
 }
 
+std::string strict_2d_finite_q_diagnostics_header()
+{
+    return "iq,qfrac_x,qfrac_y,qfrac_z,q_physical,qhat_x,qhat_y,q_weight,head_overlap,"
+           "p_head_real,p_head_imag,p_head_over_q_real,p_head_over_q_imag,"
+           "p_head_body_fro,p_body_head_fro,p_body_body_fro,"
+           "analytic_p_over_q_real,analytic_p_over_q_imag,wc_head_real,wc_head_imag,"
+           "wc_head_body_fro,wc_body_head_fro,wc_body_body_fro,"
+           "alpha_wc_head_real,alpha_wc_head_imag,alpha_wc_head_body_fro,"
+           "alpha_wc_body_head_fro,alpha_wc_body_body_fro,"
+           "analytic_wc_limit_real,analytic_wc_limit_imag,q_wc_head_real,"
+           "q_wc_head_imag,weighted_wc_head_real,weighted_wc_head_imag,"
+           "weighted_wc_head_body_fro,weighted_wc_body_head_fro,"
+           "weighted_wc_body_body_fro,metal_analytic_wc_head_real,"
+           "metal_analytic_wc_head_imag,metal_analytic_wc_head_body_fro,"
+           "metal_analytic_wc_body_head_fro,metal_analytic_wc_body_body_fro";
+}
+
+std::string strict_2d_raw_gamma_chi0_diagnostics_header()
+{
+    return "ifreq,frequency,head_column,chi0_head_real,chi0_head_imag,"
+           "chi0_head_body_fro,chi0_body_head_fro,chi0_body_body_fro,n_auxiliary";
+}
+
+std::string strict_2d_gamma_wc_diagnostics_header()
+{
+    return "ifreq,frequency,q_weight,gamma_area,wc_head_real,wc_head_imag,"
+           "wc_head_body_fro,wc_body_head_fro,wc_body_body_fro,"
+           "alpha_wc_head_real,alpha_wc_head_imag,alpha_wc_head_body_fro,"
+           "alpha_wc_body_head_fro,alpha_wc_body_body_fro,weighted_wc_head_real,"
+           "weighted_wc_head_imag,weighted_wc_head_body_fro,weighted_wc_body_head_fro,"
+           "weighted_wc_body_body_fro";
+}
+
+std::string strict_2d_gamma_wc_transform_diagnostics_header()
+{
+    return "ifreq,frequency,pw_to_auxiliary_scale,pw_head_analytic_real,"
+           "pw_head_analytic_imag,aux_head_expected_real,aux_head_expected_imag,"
+           "aux_head_roundtrip_real,aux_head_roundtrip_imag,pw_head_roundtrip_real,"
+           "pw_head_roundtrip_imag,roundtrip_relative_error";
+}
+
+int strict_2d_head_eigenvector_column(const double *eigenvalues, const int count)
+{
+    if (eigenvalues == nullptr || count < 1)
+        throw std::logic_error("strict 2D diagnostic Coulomb eigenvalues are unavailable");
+    return static_cast<int>(std::max_element(eigenvalues, eigenvalues + count) - eigenvalues);
+}
+
+int strict_2d_diagnostic_head_first_index(const int index, const int head_index)
+{
+    if (index < 0 || head_index < 0)
+        throw std::logic_error("strict 2D diagnostic basis index is invalid");
+    if (index == head_index) return 0;
+    return index < head_index ? index + 1 : index;
+}
+
+std::vector<Vector3_Order<double>> strict_2d_diagnostic_qpoint_order(
+    const std::vector<Vector3_Order<double>> &qpoints, const bool diagnostics_enabled)
+{
+    auto ordered = qpoints;
+    if (!diagnostics_enabled) return ordered;
+    const auto gamma = std::find_if(ordered.begin(), ordered.end(),
+                                    [](const auto &q) { return is_gamma_point(q); });
+    if (gamma == ordered.end())
+        throw std::logic_error("strict 2D diagnostics require a Gamma q point");
+    std::rotate(ordered.begin(), gamma, std::next(gamma));
+    return ordered;
+}
+
 bool use_strict_2d_complete_wc_gamma_route(const bool replace_w_head,
                                            const int option_dielect_func,
                                            const bool use_2d_dielectric,
@@ -89,12 +293,66 @@ bool use_strict_2d_complete_wc_gamma_route(const bool replace_w_head,
            && gamma_point && headwing_data_available;
 }
 
+bool use_metallic_static_complete_wc_gamma_route(const bool replace_w_head,
+                                                const int option_dielect_func,
+                                                const bool gamma_point,
+                                                const bool headwing_data_available,
+                                                const bool finite_temperature_static)
+{
+    return replace_w_head && option_dielect_func == 3 && gamma_point &&
+           headwing_data_available && finite_temperature_static;
+}
+
 using abf_qspace_complex_block_map_t =
     atom_mapping<std::map<Vector3_Order<double>, matrix_m<std::complex<double>>>>::pair_t_old;
 using abf_rspace_complex_block_map_t =
     atom_mapping<std::map<Vector3_Order<int>, matrix_m<std::complex<double>>>>::pair_t_old;
 using abf_rspace_dense_block_map_t =
     std::map<atom_t, std::map<atom_t, std::map<Vector3_Order<int>, ComplexMatrix>>>;
+
+void project_blacs_matrix_in_basis(const matrix_m<std::complex<double>> &matrix_local,
+                                          const matrix_m<std::complex<double>> &basis_local,
+                                          const ArrayDesc &matrix_desc, const int active_size,
+                                          matrix_m<std::complex<double>> &work_local,
+                                          matrix_m<std::complex<double>> &projected_local)
+{
+    if (matrix_desc.m() != matrix_desc.n() || active_size < 1 || active_size > matrix_desc.m() ||
+        matrix_local.nr() != matrix_desc.m_loc() || matrix_local.nc() != matrix_desc.n_loc() ||
+        basis_local.nr() != matrix_desc.m_loc() || basis_local.nc() != matrix_desc.n_loc() ||
+        work_local.nr() != matrix_desc.m_loc() || work_local.nc() != matrix_desc.n_loc() ||
+        projected_local.nr() != matrix_desc.m_loc() || projected_local.nc() != matrix_desc.n_loc())
+        throw LIBRPA_RUNTIME_ERROR(
+            "Gamma Coulomb-basis projection dimensions are inconsistent");
+
+    work_local.zero_out();
+    projected_local.zero_out();
+    ScalapackConnector::pgemm_f('N', 'N', matrix_desc.m(), active_size, matrix_desc.m(), C_ONE,
+                                matrix_local.ptr(), 1, 1, matrix_desc.desc, basis_local.ptr(), 1, 1,
+                                matrix_desc.desc, C_ZERO, work_local.ptr(), 1, 1, matrix_desc.desc);
+    ScalapackConnector::pgemm_f('C', 'N', active_size, active_size, matrix_desc.m(), C_ONE,
+                                basis_local.ptr(), 1, 1, matrix_desc.desc, work_local.ptr(), 1, 1,
+                                matrix_desc.desc, C_ZERO, projected_local.ptr(), 1, 1,
+                                matrix_desc.desc);
+}
+
+void restore_blacs_matrix_from_basis(
+    const matrix_m<std::complex<double>> &projected_local,
+    const matrix_m<std::complex<double>> &basis_local, const ArrayDesc &matrix_desc,
+    const int active_size, matrix_m<std::complex<double>> &work_local,
+    matrix_m<std::complex<double>> &matrix_local)
+{
+    if (matrix_desc.m() != matrix_desc.n() || active_size < 1 || active_size > matrix_desc.m())
+        throw LIBRPA_RUNTIME_ERROR("Gamma Coulomb-basis restoration dimensions are inconsistent");
+    ScalapackConnector::pgemm_f(
+        'N', 'N', matrix_desc.m(), active_size, active_size, C_ONE,
+        basis_local.ptr(), 1, 1, matrix_desc.desc, projected_local.ptr(), 1, 1,
+        matrix_desc.desc, C_ZERO, work_local.ptr(), 1, 1, matrix_desc.desc);
+    ScalapackConnector::pgemm_f(
+        'N', 'C', matrix_desc.m(), matrix_desc.m(), active_size, C_ONE,
+        work_local.ptr(), 1, 1, matrix_desc.desc, basis_local.ptr(), 1, 1,
+        matrix_desc.desc, C_ZERO, matrix_local.ptr(), 1, 1, matrix_desc.desc);
+}
+
 
 template <class T>
 static std::vector<double> compute_gamma_s_head_vector_impl(
@@ -943,7 +1201,7 @@ CorrEnergy compute_RPA_correlation_blacs_2d_gamma_only(Chi0 &chi0, atpair_k_cplx
         for (const auto &freq : chi0.tfg.get_freq_nodes())
         {
             // const auto ifreq = chi0.tfg.get_freq_index(freq);
-            const double freq_weight = chi0.tfg.find_freq_weight(freq);
+            const double freq_weight = chi0.tfg.find_correlation_frequency_weight(freq);
             double pi_freq_begin = omp_get_wtime();
             chi0_block.zero_out();
             {
@@ -1096,8 +1354,8 @@ CorrEnergy compute_RPA_correlation_blacs_2d_gamma_only(Chi0 &chi0, atpair_k_cplx
                 lib_printf("| TIME of DET-freq-q:  %f,  q: ( %f, %f, %f)  TOT: %f  CHI_arr: %f  CHI_comm: %f, CHI_2d: %f, Pi: %f, Det: %f\n",freq, q.x,q.y,q.z,pi_freq_end-pi_freq_begin, chi_arr_time,chi_comm_time,chi_2d_time,pi_end-pi_begin,det_end-pi_end);
                 complex<double> rpa_for_omega_q = complex<double>(trace_pi + ln_det);
                 const auto qweight = chi0.q_weight(q);
-                cRPA_q[q] += rpa_for_omega_q * freq_weight * qweight / TWO_PI;//!check
-                tot_RPA_energy += rpa_for_omega_q * freq_weight * qweight / TWO_PI;
+                cRPA_q[q] += rpa_for_omega_q * freq_weight * qweight;
+                tot_RPA_energy += rpa_for_omega_q * freq_weight * qweight;
             }
         }
     }
@@ -1339,7 +1597,7 @@ CorrEnergy compute_RPA_correlation_blacs_2d(Chi0 &chi0, atpair_k_cplx_mat_t &cou
         for (const auto &freq: chi0.tfg.get_freq_nodes())
         {
             const auto ifreq = chi0.tfg.get_freq_index(freq);
-            const double freq_weight = chi0.tfg.find_freq_weight(freq);
+            const double freq_weight = chi0.tfg.find_correlation_frequency_weight(freq);
             double pi_freq_begin = omp_get_wtime();
             chi0_block.zero_out();
             {
@@ -1527,8 +1785,8 @@ CorrEnergy compute_RPA_correlation_blacs_2d(Chi0 &chi0, atpair_k_cplx_mat_t &cou
                 }
                 //cout << " ifreq:" << freq << "      rpa_for_omega_k: " << rpa_for_omega_q << "      lnt_det: " << ln_det << "    trace_pi " << trace_pi << endl;
                 const auto qweight = chi0.q_weight(q);
-                cRPA_q[q] += rpa_for_omega_q * freq_weight * qweight / TWO_PI;//!check
-                tot_RPA_energy += rpa_for_omega_q * freq_weight * qweight / TWO_PI;
+                cRPA_q[q] += rpa_for_omega_q * freq_weight * qweight;
+                tot_RPA_energy += rpa_for_omega_q * freq_weight * qweight;
             }
         }
     }
@@ -1565,6 +1823,16 @@ complex<double> compute_pi_det_blacs_2d(Matz &loc_piT, const ArrayDesc &arrdesc_
         (solve_rhs != nullptr && (rhs_desc->m() != n ||
          rhs_desc->ictxt() != arrdesc_pi.ictxt() || !solve_rhs->is_col_major())))
         throw std::invalid_argument("RPA thin RHS requires matching owning descriptors");
+
+    int invalid_local = 0;
+    for (int j = 0; j < arrdesc_pi.n_loc(); ++j)
+        for (int i = 0; i < arrdesc_pi.m_loc(); ++i)
+            if (!std::isfinite(loc_piT(i, j).real()) || !std::isfinite(loc_piT(i, j).imag()))
+                invalid_local = 1;
+    int invalid_global = 0;
+    MPI_Allreduce(&invalid_local, &invalid_global, 1, MPI_INT, MPI_MAX, arrdesc_pi.comm());
+    if (invalid_global != 0)
+        throw LIBRPA_RUNTIME_ERROR("RPA log determinant received nonfinite data");
 
     const auto check_info = [&](const char* operation)
     {
@@ -1721,8 +1989,10 @@ CorrEnergy compute_RPA_correlation(LibrpaParallelRouting routing, const Chi0 &ch
 
     CorrEnergy corr;
     const auto &comm_h = chi0.comm_h;
-    if (comm_h.myid == 0)
-        lib_printf("Calculating EcRPA without BLACS/ScaLAPACK\n");
+    if (comm_h.myid == 0) lib_printf("Calculating EcRPA without BLACS/ScaLAPACK\n");
+    const double rpa_lambda = rpa_lambda_from_environment();
+    if (comm_h.myid == 0 && rpa_lambda != 1.0)
+        lib_printf("Prototype RPA coupling scale lambda = %.16g\n", rpa_lambda);
     // lib_printf("Begin cal cRPA , pid:  %d\n", comm_h.myid);
     const auto & mf = chi0.mf;
 
@@ -1814,6 +2084,12 @@ CorrEnergy compute_RPA_correlation(LibrpaParallelRouting routing, const Chi0 &ch
             }
         }
     }
+    if (rpa_lambda != 1.0)
+    {
+        for (auto &freq_q : pi_freq_q)
+            for (auto &q_pi : freq_q.second)
+                q_pi.second *= complex<double>(rpa_lambda, 0.0);
+    }
     // lib_printf("Finish Pi communicate %4d, size %zu\n", comm_h.myid, pi_freq_q_Mu_Nu.size());
     comm_h.barrier();
     // if (comm_h.myid == 0)
@@ -1826,7 +2102,7 @@ CorrEnergy compute_RPA_correlation(LibrpaParallelRouting routing, const Chi0 &ch
         for (const auto &freq_qpi : pi_freq_q)
         {
             const auto freq = freq_qpi.first;
-            const double freq_weight = chi0.tfg.find_freq_weight(freq);
+            const double freq_weight = chi0.tfg.find_correlation_frequency_weight(freq);
             for (const auto &q_pi : freq_qpi.second)
             {
                 const auto q = q_pi.first;
@@ -1873,9 +2149,10 @@ CorrEnergy compute_RPA_correlation(LibrpaParallelRouting routing, const Chi0 &ch
                 // cout << endl;
                 rpa_for_omega_q = ln_det + trace_pi;
                 const auto kweight = chi0.q_weight(q);
-                // cout << " ifreq:" << freq << "      rpa_for_omega_k: " << rpa_for_omega_q << "      lnt_det: " << ln_det << "    trace_pi " << trace_pi << endl;
-                cRPA_q[q] += rpa_for_omega_q * freq_weight * kweight / TWO_PI;
-                tot_RPA_energy += rpa_for_omega_q * freq_weight * kweight / TWO_PI;
+                // cout << " ifreq:" << freq << "      rpa_for_omega_k: " << rpa_for_omega_q << "
+                // lnt_det: " << ln_det << "    trace_pi " << trace_pi << endl;
+                cRPA_q[q] += rpa_for_omega_q * freq_weight * kweight;
+                tot_RPA_energy += rpa_for_omega_q * freq_weight * kweight;
             }
         }
         // lib_printf("Finish EcRPA %4d, size %zu\n", comm_h.myid, pi_freq_q_Mu_Nu.size());
@@ -2870,6 +3147,39 @@ WcFreqQResult compute_Wc_freq_q_impl(
                 filtered_coulomb.data(), 1, 1, desc_filtered_coulomb.desc, blacs_h.ictxt);
         }
 #endif
+        bool has_metallic_static_frequency = false;
+        if (df_headwing != nullptr)
+        {
+            for (const auto &frequency : chi0.tfg.get_freq_nodes())
+            {
+                const int frequency_index = chi0.tfg.get_freq_index(frequency);
+                if (df_headwing->is_metallic_static_frequency(frequency_index))
+                {
+                    has_metallic_static_frequency = true;
+                    break;
+                }
+            }
+        }
+        const bool prepare_metallic_static_complete_wc =
+            use_metallic_static_complete_wc_gamma_route(
+                replace_w_head, option_dielect_func, is_gamma_point(q),
+                !epsmac_LF_imagfreq.empty() && df_headwing != nullptr,
+                has_metallic_static_frequency);
+        matrix_m<std::complex<double>> gamma_projected_coulomb_sqrt;
+        if (prepare_metallic_static_complete_wc)
+        {
+            gamma_projected_coulomb_sqrt =
+                init_local_mat<complex<double>>(desc_nabf_nabf_opt, MAJOR::COL);
+            // The cell routines extract the regular body of this operator.
+            // It must be expressed in the same fixed Coulomb basis as epsilon.
+            project_blacs_matrix_in_basis(
+                coulwc_block, coul_eigen_block, desc_nabf_nabf_opt,
+                as_int(n_nonsingular), coul_chi0_block, gamma_projected_coulomb_sqrt);
+            if (comm_h.is_root())
+                std::cout << "Prepared the Wc Coulomb square root in the fixed Gamma "
+                             "basis for the complete-Wc average."
+                          << std::endl;
+        }
         if (gamma_full_headwing && n_singular != 0)
         {
             librpa_int::global::lib_printf_root(
@@ -3066,6 +3376,12 @@ WcFreqQResult compute_Wc_freq_q_impl(
                         std::sqrt(std::max(0.0, eigenvalues.c[i]));
             }
         }
+        else if (!use_real_gamma && is_gamma_point(q) && df_headwing != nullptr &&
+                 (has_metallic_static_frequency || option_dielect_func == 3))
+        {
+            df_headwing->wing_mu_to_lambda(sqrtveig_blacs, desc_nabf_nabf_opt,
+                                           as_size(n_nonsingular), &blacs_h);
+        }
         if (!use_real_gamma) sqrtveig_blacs.clear();
         global::profiler.stop("epsilon_prepare_couleps_sqrt");
         librpa_int::global::lib_printf_root("Time to prepare sqrt root of Coulomb for Epsilon(q) (seconds, Wall/CPU): %f %f\n",
@@ -3114,6 +3430,11 @@ WcFreqQResult compute_Wc_freq_q_impl(
         for (const auto &freq : chi0.tfg.get_freq_nodes())
         {
             const auto ifreq = chi0.tfg.get_freq_index(freq);
+            const bool metallic_static_complete_wc_gamma =
+                use_metallic_static_complete_wc_gamma_route(
+                    replace_w_head, option_dielect_func, is_gamma_point(q),
+                    !epsmac_LF_imagfreq.empty() && df_headwing != nullptr,
+                    df_headwing != nullptr && df_headwing->is_metallic_static_frequency(ifreq));
             global::profiler.start("epsilon_wc_work_q_omega");
             global::profiler.start("epsilon_prepare_chi0_2d", "Prepare Chi0 2D block");
             // Complex consumers (including symmetry restoration) need only the active frequency.
@@ -3235,7 +3556,7 @@ WcFreqQResult compute_Wc_freq_q_impl(
                          << endl;
                 if (df_headwing == nullptr)
                     throw LIBRPA_RUNTIME_ERROR("Head/wing dielectric function is not initialized");
-                if (strict_2d_complete_wc_gamma)
+                if (strict_2d_complete_wc_gamma || metallic_static_complete_wc_gamma)
                 {
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
                     if (use_gpu_replace_scalapack)
@@ -3246,31 +3567,25 @@ WcFreqQResult compute_Wc_freq_q_impl(
                         ddla::DDLA_CHECK(ddla::ddlaSynchronize(blacs_h.ddla_handle));
                     }
 #endif
-                    const int n_coulomb = as_int(n_nonsingular);
-                    // The complete Gamma Wc is assembled in the Coulomb eigenbasis.
-                    ScalapackConnector::pgemm_f(
-                        'N', 'N', n_abf, n_coulomb, n_abf, C_ONE, chi0_block.ptr(), 1, 1,
-                        desc_nabf_nabf_opt.desc, coul_eigen_block.ptr(), 1, 1,
-                        desc_nabf_nabf_opt.desc, C_ZERO, coul_chi0_block.ptr(), 1, 1,
-                        desc_nabf_nabf_opt.desc);
-                    ScalapackConnector::pgemm_f('C', 'N', n_coulomb, n_coulomb, n_abf, C_ONE,
-                                                coul_eigen_block.ptr(), 1, 1,
-                                                desc_nabf_nabf_opt.desc, coul_chi0_block.ptr(), 1,
-                                                1, desc_nabf_nabf_opt.desc, C_ZERO,
-                                                chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc);
-                    df_headwing->rewrite_strict_2d_wc(chi0_block, ifreq, desc_nabf_nabf_opt,
-                                                      strict_2d_regular_coulomb_basis, &blacs_h);
-                    ScalapackConnector::pgemm_f(
-                        'N', 'N', n_abf, n_coulomb, n_coulomb, C_ONE, coul_eigen_block.ptr(), 1, 1,
-                        desc_nabf_nabf_opt.desc, chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc,
-                        C_ZERO, coul_chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc);
-                    ScalapackConnector::pgemm_f('N', 'C', n_abf, n_abf, n_coulomb, C_ONE,
-                                                coul_chi0_block.ptr(), 1, 1,
-                                                desc_nabf_nabf_opt.desc, coul_eigen_block.ptr(), 1,
-                                                1, desc_nabf_nabf_opt.desc, C_ZERO,
-                                                chi0_block.ptr(), 1, 1, desc_nabf_nabf_opt.desc);
-                    df_headwing->apply_strict_2d_multilayer_wc_correction(
-                        chi0_block, ifreq, coul_eigen_block, desc_nabf_nabf_opt);
+                    // The mainline dielectric matrix is in the ABF basis, whereas the
+                    // complete-cell integrator separates channels in the fixed Coulomb basis.
+                    auto gamma_epsilon = init_local_mat<complex<double>>(desc_nabf_nabf_opt, MAJOR::COL);
+                    project_blacs_matrix_in_basis(
+                        chi0_block, coul_eigen_block, desc_nabf_nabf_opt,
+                        as_int(n_nonsingular), coul_chi0_block, gamma_epsilon);
+                    if (metallic_static_complete_wc_gamma)
+                        df_headwing->rewrite_metallic_static_wc(
+                            gamma_epsilon, ifreq, desc_nabf_nabf_opt, gamma_projected_coulomb_sqrt);
+                    else
+                        df_headwing->rewrite_strict_2d_wc(
+                            gamma_epsilon, ifreq, desc_nabf_nabf_opt,
+                            strict_2d_regular_coulomb_basis, &blacs_h);
+                    restore_blacs_matrix_from_basis(
+                        gamma_epsilon, coul_eigen_block, desc_nabf_nabf_opt,
+                        as_int(n_nonsingular), coul_chi0_block, chi0_block);
+                    if (strict_2d_complete_wc_gamma)
+                        df_headwing->apply_strict_2d_multilayer_wc_correction(
+                            chi0_block, ifreq, coul_eigen_block, desc_nabf_nabf_opt);
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
                     if (use_gpu_replace_scalapack && chi0_block.size())
                         ddla::DDLA_CHECK(ddla::ddlaMemcpy(blacs_h.ddla_handle, chi0_block_ptr,
@@ -3485,13 +3800,13 @@ WcFreqQResult compute_Wc_freq_q_impl(
             dump_chi_tile("epsinv_minus_identity", use_real_gamma && !gamma_head_only ? 1e-15 : 1e-10);
 
             profiler.start("epsilon_to_wc");
-            if (strict_2d_complete_wc_gamma)
+            if (strict_2d_complete_wc_gamma || metallic_static_complete_wc_gamma)
             {
                 if (ifreq == 0 && comm_h.is_root())
-                    std::cout << "Skipping factorized q=0 Coulomb multiplication because the "
-                                 "strict 2D branch already contains the complete Gamma-cell Wc "
-                                 "average."
-                              << std::endl;
+                    std::cout
+                        << "Skipping factorized q=0 Coulomb multiplication because the analytic "
+                           "branch already contains the complete Gamma-cell Wc average."
+                        << std::endl;
             }
             else if (gamma_full_headwing)
             {
