@@ -34,6 +34,7 @@ option(LIBRPA_VERBOSE_OUTPUT       "Flag to print verbose information in stdout 
 option(LIBRPA_USE_CUDA             "Enable the CUDA backend" OFF)
 option(LIBRPA_USE_HIP              "Enable the HIP backend" OFF)
 option(LIBRPA_USE_DDLA "Use LibDDLA for distributed linear algebra" OFF)
+option(LIBRPA_USE_SPARSEIR "Use libsparseir for finite-temperature IR grids" OFF)
 if(LIBRPA_USE_CUDA OR LIBRPA_USE_HIP)
   set(LIBRPA_USE_DDLA ON CACHE BOOL "Use LibDDLA for distributed linear algebra" FORCE)
 endif()
@@ -50,6 +51,9 @@ set(GREENX_SOURCE_DIR "${GREENX_SOURCE_DIR}" CACHE PATH "External greenX source 
 set(GREENX_PATH "${GREENX_PATH}" CACHE PATH "Prebuilt greenX installation prefix")
 set(ELPA_SOURCE_DIR "${ELPA_SOURCE_DIR}" CACHE PATH "External ELPA source tree to build")
 set(ELPA_PATH "${ELPA_PATH}" CACHE PATH "External ELPA installation prefix")
+set(SPARSEIR_SOURCE_DIR "${SPARSEIR_SOURCE_DIR}" CACHE PATH "External libsparseir source tree")
+set(SPARSEIR_PATH "${SPARSEIR_PATH}" CACHE PATH "Prebuilt libsparseir installation prefix")
+set(LIBXPREC_SOURCE_DIR "${LIBXPREC_SOURCE_DIR}" CACHE PATH "External libxprec source tree for offline libsparseir builds")
 
 # Deprecation stops
 if(LIBRPA_USE_CMAKE_INC)
@@ -523,7 +527,7 @@ endif()
 
 # Initialize the install RPATH before GreenX and the Fortran binding create
 # their targets. RUNPATH is not inherited by transitive shared dependencies.
-if(LIBRPA_ENABLE_DRIVER OR LIBRPA_DDLA_TARGET)
+if(LIBRPA_ENABLE_DRIVER OR LIBRPA_DDLA_TARGET OR LIBRPA_USE_SPARSEIR)
   if(APPLE)
     list(APPEND CMAKE_INSTALL_RPATH "@loader_path" "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
   elseif(UNIX)
@@ -533,6 +537,12 @@ if(LIBRPA_ENABLE_DRIVER OR LIBRPA_DDLA_TARGET)
 endif()
 
 include(ResolveGreenX)
+set(LIBRPA_SPARSEIR_TARGET "")
+if(LIBRPA_USE_SPARSEIR)
+  include(ResolveSparseIR)
+  add_compile_definitions("LIBRPA_USE_SPARSEIR")
+endif()
+message(STATUS "Use libsparseir                : ${LIBRPA_USE_SPARSEIR}")
 message(STATUS "Third-party sources: ${LIBRPA_THIRDPARTY_SUMMARY}")
 
 function(librpa_keep_cxx_includes_explicit)

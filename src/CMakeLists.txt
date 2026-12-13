@@ -27,6 +27,14 @@ set_target_properties(rpa_lib PROPERTIES
 
 target_link_libraries(rpa_lib PRIVATE ${LIBRPA_GREENX_TARGET})
 
+if(LIBRPA_SPARSEIR_TARGET)
+  get_target_property(_sparseir_imported ${LIBRPA_SPARSEIR_TARGET} IMPORTED)
+  if(NOT _sparseir_imported)
+    add_dependencies(rpa_lib ${LIBRPA_SPARSEIR_TARGET})
+  endif()
+  target_link_libraries(rpa_lib PRIVATE ${LIBRPA_SPARSEIR_TARGET})
+endif()
+
 if(LIBRPA_ELPA_TARGET)
   # Public LibRPA headers include ELPA declarations, so consumers need the
   # selected ELPA target's include directories as part of the interface.
@@ -72,6 +80,9 @@ if(LIBRPA_USE_LIBRI)
 endif()
 if(LIBRPA_USE_ELPA)
   target_compile_definitions(rpa_lib PUBLIC LIBRPA_USE_ELPA)
+endif()
+if(LIBRPA_USE_SPARSEIR)
+  target_compile_definitions(rpa_lib PUBLIC LIBRPA_USE_SPARSEIR)
 endif()
 if(LIBRPA_VERBOSE_OUTPUT)
   target_compile_definitions(rpa_lib PUBLIC LIBRPA_VERBOSE)
