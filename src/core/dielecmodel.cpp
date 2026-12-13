@@ -3700,12 +3700,16 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
                     const auto &wg = this->meanfield_df.get_weight()[isp];
                     const auto &velocity = velocity_bz[isp];
 
+                    const double wg_member_scale =
+                        (use_soc_wing || !ibz_occupations_star_weighted)
+                            ? bz_weight_scale_wing
+                            : 1.0 / static_cast<double>(star.members.size());
                     for (int iocc = 0; iocc != n_states; ++iocc)
                     {
-                        const double wg_occ = wg(ik_ibz, iocc) * bz_weight_scale_wing;
+                        const double wg_occ = wg(ik_ibz, iocc) * wg_member_scale;
                         for (int iunocc = iocc + 1; iunocc != n_states; ++iunocc)
                         {
-                            const double wg_unocc = wg(ik_ibz, iunocc) * bz_weight_scale_wing;
+                            const double wg_unocc = wg(ik_ibz, iunocc) * wg_member_scale;
                             double factor1 = 0.0;
                             double factor2 = 0.0;
                             if (use_soc_wing)

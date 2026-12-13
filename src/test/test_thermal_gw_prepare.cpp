@@ -23,7 +23,7 @@ void check_q_restore(bool shrink, bool time_reversal)
     h.set_atoms({0, 0}, {0, 0, 0, 2, 0, 0});
     h.set_ao_basis_wfc({1, 1}, {{0}, {0}});
     h.set_ao_basis_aux({1, 1}, {{0}, {0}});
-    h.set_basis_convention(-1, 0, LIBRPA_ANGULAR_ORDER_NATURAL, LIBRPA_RSH_COEFF_1_M,
+    h.set_basis_convention(1, 0, LIBRPA_ANGULAR_ORDER_NATURAL, LIBRPA_RSH_COEFF_1_M,
                            LIBRPA_RSH_COEFF_1_M);
     const int rotations[]{1, 0, 0, 0, 1, 0, 0, 0, 1, -1, 0, 0, 0, -1, 0, 0, 0, -1};
     h.set_symmetry_operations(2, 1, rotations);

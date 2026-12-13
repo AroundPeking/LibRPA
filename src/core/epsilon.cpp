@@ -2758,7 +2758,9 @@ WcFreqQResult compute_Wc_freq_q_impl(
         comm_h.allreduce(&local_separate_coulomb, &global_separate_coulomb, 1, MPI_MAX);
         shared_coulomb = global_separate_coulomb == 0;
         use_real_gamma = gamma_only && !use_full_headwing && !restore_chi0 &&
-            chi0.mf.get_n_spinor() == 1;
+            chi0.mf.get_n_spinor() == 1 &&
+            chi0.tfg.get_grid_type() != LIBRPA_TFGRID_FD_MATSUBARA &&
+            !chi0.mf.get_fermi_dirac_reference().enabled;
     }
 #endif
     global::lib_printf_root(use_real_gamma ? "Calculating Gamma-only Wc with real FP64 matrices\n"
@@ -3376,8 +3378,7 @@ WcFreqQResult compute_Wc_freq_q_impl(
                         std::sqrt(std::max(0.0, eigenvalues.c[i]));
             }
         }
-        else if (!use_real_gamma && is_gamma_point(q) && df_headwing != nullptr &&
-                 (has_metallic_static_frequency || option_dielect_func == 3))
+        else if (!use_real_gamma && prepare_metallic_static_complete_wc)
         {
             df_headwing->wing_mu_to_lambda(sqrtveig_blacs, desc_nabf_nabf_opt,
                                            as_size(n_nonsingular), &blacs_h);
