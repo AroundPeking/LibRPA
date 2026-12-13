@@ -53,6 +53,7 @@ struct GwAnaconGrid
 {
     std::vector<librpa_int::cplxdb> imagfreqs;
     bool resample;
+    bool is_fd_matsubara = false;
 };
 
 // Map a compact collected k-list back to its buffer position.
@@ -128,7 +129,8 @@ GwAnaconGrid make_gw_anacon_grid(
             "thermal GW continuation uses the supplied fermionic grid; legacy resampling is disabled");
     if (!use_new_nfreq && !use_new_grid_type)
     {
-        return {make_imagfreqs(source_freq_nodes), false};
+        return {make_imagfreqs(source_freq_nodes), false,
+                source_grid_type == LIBRPA_TFGRID_FD_MATSUBARA};
     }
 
     const int nfreq = use_new_nfreq ? opts.anacon_nfreq : source_nfreq;
@@ -171,7 +173,8 @@ int gw_anacon_resample_n_params(const LibrpaOptions &opts)
 std::unique_ptr<librpa_int::AnalyCont> make_gw_anacon(
     const LibrpaOptions &opts, const int n_params_anacon, const int n_params_anacon_resample,
     const std::vector<librpa_int::cplxdb> &source_imagfreqs,
-    const std::vector<librpa_int::cplxdb> &source_data, const GwAnaconGrid &anacon_grid)
+    const std::vector<librpa_int::cplxdb> &source_data, const GwAnaconGrid &anacon_grid,
+    const double state_energy_offset_ha = -1.0)
 {
     if (n_params_anacon == 0)
     {
@@ -179,6 +182,37 @@ std::unique_ptr<librpa_int::AnalyCont> make_gw_anacon(
     }
     if (!anacon_grid.resample)
     {
+        if (anacon_grid.is_fd_matsubara && state_energy_offset_ha >= 0.0)
+        {
+            // SparseIR fermionic grids for all-electron metals span 5-6 decades
+            // (e.g. 0.003 Ha to >8000 Ha for core levels). Trimming the
+            // ultra-high-frequency asymptotic tail relative to the target
+            // state's energy offset preserves low-frequency resolution and
+            // prevents Pade conditioning spikes on valence/conduction bands.
+            const double omega_cut = std::max(20.0, 10.0 * std::abs(state_energy_offset_ha));
+            const int n_data = static_cast<int>(source_imagfreqs.size());
+            const int min_keep = std::min(n_data, std::max(n_params_anacon > 0 ? n_params_anacon : 16, 16));
+            std::vector<librpa_int::cplxdb> window_xs;
+            std::vector<librpa_int::cplxdb> window_ys;
+            window_xs.reserve(n_data);
+            window_ys.reserve(n_data);
+            for (int i = 0; i < n_data; ++i)
+            {
+                if (std::abs(source_imagfreqs[i].imag()) <= omega_cut ||
+                    static_cast<int>(window_xs.size()) < min_keep)
+                {
+                    window_xs.push_back(source_imagfreqs[i]);
+                    window_ys.push_back(source_data[i]);
+                }
+            }
+            if (static_cast<int>(window_xs.size()) < n_data)
+            {
+                return librpa_int::make_analycont(opts.anacon_method, n_params_anacon, window_xs,
+                                                  window_ys, opts.anacon_ridge_lambda,
+                                                  opts.anacon_ridge_den_weight,
+                                                  opts.anacon_aaa_tolerance);
+            }
+        }
         return librpa_int::make_analycont(opts.anacon_method, n_params_anacon, source_imagfreqs,
                                           source_data, opts.anacon_ridge_lambda,
                                           opts.anacon_ridge_den_weight, opts.anacon_aaa_tolerance);
@@ -274,11 +308,12 @@ std::vector<double> compute_hedin_shifts(
                     sigc_diag, isp, ik_collect, i_ref, nk_collect, nfreq, n_states_calc);
                 try
                 {
+                    const double ref_offset = mf.get_eigenvals()[isp](ik, state_ref) - mf.get_efermi();
                     const auto pade =
                         make_gw_anacon(opts, opts.n_params_anacon, gw_anacon_resample_n_params(opts),
-                                       imagfreqs, sigc_ref_state, anacon_grid);
-                    const auto sigc_ref = pade->get(librpa_int::cplxdb{
-                        mf.get_eigenvals()[isp](ik, state_ref) - mf.get_efermi(), 0.0});
+                                       imagfreqs, sigc_ref_state, anacon_grid,
+                                       std::abs(ref_offset));
+                    const auto sigc_ref = pade->get(librpa_int::cplxdb{ref_offset, 0.0});
                     return sigc_ref.real() + vexx[ref_idx] - vxc[ref_idx];
                 }
                 catch (const librpa_int::AnalyContError &error)
@@ -384,7 +419,8 @@ void evaluate_spectral_function_diagonal(
                 try
                 {
                     const auto pade = make_gw_anacon(opts, n_params_anacon, n_params_anacon_resample,
-                                                     imagfreqs, sigc_state, anacon_grid);
+                                                     imagfreqs, sigc_state, anacon_grid,
+                                                     std::abs(eks_state - efermi));
                     for (int iomega = 0; iomega != n_omegas; ++iomega)
                     {
                         try
@@ -1232,7 +1268,8 @@ void librpa_get_g0w0_qpe_kgrid(LibrpaHandler *h, const LibrpaOptions *p_opts, co
                 {
                     const auto pade =
                         make_gw_anacon(opts, opts.n_params_anacon, gw_anacon_resample_n_params(opts),
-                                       imagfreqs, sigc_state, anacon_grid);
+                                       imagfreqs, sigc_state, anacon_grid,
+                                       std::abs(eks_state - efermi));
                     int flag_qpe_solver = solve_qpe_with_option(
                         option_qpe_solver, *pade, eks_state, efermi + hedin_shifts[start_k + i],
                         vxc_state, exx_state, e_qp, sigc, diff_init, thres_qpe, n_iter_max, damp_fac,
@@ -1459,7 +1496,8 @@ void librpa_get_g0w0_qpe_band_k(LibrpaHandler *h, const LibrpaOptions *p_opts, c
                 {
                     const auto pade =
                         make_gw_anacon(opts, opts.n_params_anacon, gw_anacon_resample_n_params(opts),
-                                       imagfreqs, sigc_state, anacon_grid);
+                                       imagfreqs, sigc_state, anacon_grid,
+                                       std::abs(eks_state - efermi));
                     int flag_qpe_solver = solve_qpe_with_option(
                         option_qpe_solver, *pade, eks_state, efermi + hedin_shifts[start_k + i],
                         vxc_state, exx_state, e_qp, sigc, diff_init, thres_qpe, n_iter_max, damp_fac,
