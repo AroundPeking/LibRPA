@@ -1277,15 +1277,14 @@ void read_velocity_aims(ReaderContext &ctx, const MeanField &mf, const string &f
         std::stringstream ss;
         ss << file_path << file_prefix << std::setfill('0') << std::setw(6) << ik + 1 << ".dat";
 
-        if (librpa_int::file_exists(ss.str()))
-        {
-            librpa_int::require_readable_file(ss.str());
-        }
-        std::ifstream infile(ss.str(), std::ios::binary);
+        const std::string mommat_path = ss.str();
+        librpa_int::require_readable_file(mommat_path);
+        std::ifstream infile(mommat_path, std::ios::binary);
         if (!infile.is_open())
         {
-            std::cerr << "Failed to open file: " << ss.str() << std::endl;
-            continue;
+            throw LIBRPA_RUNTIME_ERROR(
+                "Failed to open FHI-aims moment file: " + mommat_path +
+                " (for ABACUS velocity_matrix, set input_preset = abacus)");
         }
 
         int i_k_point, n_state_min, n_state_max, ld, n_spin_in, n_pol_dir;
@@ -1295,11 +1294,19 @@ void read_velocity_aims(ReaderContext &ctx, const MeanField &mf, const string &f
         infile.read(reinterpret_cast<char *>(&ld), sizeof(int));
         infile.read(reinterpret_cast<char *>(&n_spin_in), sizeof(int));
         infile.read(reinterpret_cast<char *>(&n_pol_dir), sizeof(int));
+        if (!infile.good() || ld < 0 || n_spin_in <= 0 || n_pol_dir <= 0)
+        {
+            throw LIBRPA_RUNTIME_ERROR("Failed to read FHI-aims moment header from: " + mommat_path);
+        }
 
         int n_pairs = ld * n_spin_in * n_pol_dir;
         std::vector<std::complex<double>> mommat(n_pairs);
         infile.read(reinterpret_cast<char *>(mommat.data()),
                     n_pairs * sizeof(std::complex<double>));
+        if (!infile.good())
+        {
+            throw LIBRPA_RUNTIME_ERROR("Failed to read FHI-aims moment payload from: " + mommat_path);
+        }
         infile.close();
 
         const std::complex<double> minus_i(0.0, -1.0);
