@@ -4683,6 +4683,64 @@ void Chi0::free_chi0_q(const double freq, const Vector3_Order<double> q)
     ap_n_map<ComplexMatrix>().swap(chi0_for_free);
 }
 
+void Chi0::set_chi0_q_from_full_matrix(const double freq, const Vector3_Order<double> &q,
+                                       const std::vector<atpair_t> &atpairs,
+                                       const std::vector<int> &atom_naux,
+                                       const ComplexMatrix &full,
+                                       const bool additive)
+{
+    if (atom_naux.size() != static_cast<std::size_t>(atbasis_abf.n_atoms))
+        throw LIBRPA_RUNTIME_ERROR(
+            "set_chi0_q_from_full_matrix: external atom count does not match the dataset");
+    std::vector<int> offsets(atom_naux.size() + 1, 0);
+    for (std::size_t iatom = 0; iatom != atom_naux.size(); ++iatom)
+    {
+        if (atom_naux[iatom] <= 0)
+            throw LIBRPA_RUNTIME_ERROR(
+                "set_chi0_q_from_full_matrix: non-positive atom_naux entry");
+        if (static_cast<std::size_t>(atom_naux[iatom])
+            != atbasis_abf.get_atom_nb(static_cast<int>(iatom)))
+            throw LIBRPA_RUNTIME_ERROR(
+                "set_chi0_q_from_full_matrix: per-atom auxiliary size of the external response "
+                "does not match the dataset auxiliary basis");
+        offsets[iatom + 1] = offsets[iatom] + atom_naux[iatom];
+    }
+    if (full.nr != offsets.back() || full.nc != offsets.back())
+        throw LIBRPA_RUNTIME_ERROR(
+            "set_chi0_q_from_full_matrix: external matrix size does not match atom_naux");
+    for (const auto &atpair : atpairs)
+    {
+        const atom_t I = atpair.first;
+        const atom_t J = atpair.second;
+        if (I > J)
+            throw LIBRPA_RUNTIME_ERROR(
+                "set_chi0_q_from_full_matrix: expects upper-triangular atom pairs only");
+        auto &chi = chi0_q[freq][q][I][J];
+        if (additive)
+        {
+            if (chi.size == 0)
+            {
+                chi.create(atom_naux[I], atom_naux[J]);
+            }
+            else if (chi.nr != atom_naux[I] || chi.nc != atom_naux[J])
+            {
+                throw LIBRPA_RUNTIME_ERROR(
+                    "set_chi0_q_from_full_matrix: existing chi0 block size mismatch in additive mode");
+            }
+            for (int imu = 0; imu != atom_naux[I]; ++imu)
+                for (int inu = 0; inu != atom_naux[J]; ++inu)
+                    chi(imu, inu) += full(offsets[I] + imu, offsets[J] + inu);
+        }
+        else
+        {
+            chi.create(atom_naux[I], atom_naux[J]);
+            for (int imu = 0; imu != atom_naux[I]; ++imu)
+                for (int inu = 0; inu != atom_naux[J]; ++inu)
+                    chi(imu, inu) = full(offsets[I] + imu, offsets[J] + inu);
+        }
+    }
+}
+
 static bool nearly_same_qpoint(const Vector3_Order<double> &lhs,
                                const Vector3_Order<double> &rhs,
                                const double tol = 1e-5)

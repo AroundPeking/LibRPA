@@ -139,6 +139,7 @@ list(APPEND lib_sources
         api/instance_manager.cpp
         api/librpa.cpp
         api/options.cpp
+        api/sternheimer_chi0_inject.cpp
         core/analycont.cpp
         core/symmetry_context.cpp
         core/symmetry_spin_kernel.cpp

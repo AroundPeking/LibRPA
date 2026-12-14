@@ -237,6 +237,11 @@ module librpa_f03
       integer(c_int) :: option_dielect_func
       integer(c_int) :: use_2d_dielectric
       integer(c_int) :: read_sigc_mat_rf
+      integer(c_int) :: use_sternheimer_chi0
+      integer(c_int) :: use_sternheimer_chi0_deweight
+      integer(c_int) :: use_sternheimer_chi0_additive
+      real(c_double) :: sternheimer_chi0_deweight_threshold
+      character(kind=c_char, len=1) :: sternheimer_chi0_dir(LIBRPA_MAX_STRLEN)
       character(kind=c_char, len=1) :: rpa_headwing_mode(LIBRPA_MAX_STRLEN)
       real(c_double) :: sqrt_coulomb_threshold
       real(c_double) :: libri_chi0_threshold_C
@@ -399,6 +404,16 @@ module librpa_f03
       logical :: use_2d_dielectric
       !> Experimental: read NAO correlation self-energy matrix in real-space/frequency form.
       logical :: read_sigc_mat_rf
+      !> Experimental: build chi0 from external Sternheimer chi0 v1 response files.
+      logical :: use_sternheimer_chi0
+      !> Experimental: de-weight external Sternheimer M = V chi0 V files back to chi0.
+      logical :: use_sternheimer_chi0_deweight
+      !> Experimental: add external Sternheimer chi0 onto internal chi0 instead of replacing it.
+      logical :: use_sternheimer_chi0_additive
+      !> Experimental: eigenvalue threshold for filtered V^{-1} during Sternheimer de-weighting.
+      real(dp) :: sternheimer_chi0_deweight_threshold
+      !> Experimental: directory holding external Sternheimer chi0 v1 response files.
+      character(len=LIBRPA_MAX_STRLEN) :: sternheimer_chi0_dir
       !> RPA Gamma correction mode: "qavg" or "head_only".
       character(len=LIBRPA_MAX_STRLEN) :: rpa_headwing_mode
       !> Threshold for eigenvalues when taking the square root of Coulomb matrices.
@@ -456,6 +471,7 @@ module librpa_f03
          procedure :: init => librpa_init_options
          procedure :: set_output_dir => librpa_set_output_dir
          procedure :: set_restart_from_dir => librpa_set_restart_from_dir
+         procedure :: set_sternheimer_chi0_dir => librpa_set_sternheimer_chi0_dir
    end type LibrpaOptions
 
    !> \cond INTERNAL
@@ -1318,6 +1334,11 @@ contains
       call sync_opt(opts%option_dielect_func,     opts%opts_c%option_dielect_func,     direction)
       call sync_opt(opts%use_2d_dielectric,       opts%opts_c%use_2d_dielectric,       direction)
       call sync_opt(opts%read_sigc_mat_rf,        opts%opts_c%read_sigc_mat_rf,        direction)
+      call sync_opt(opts%use_sternheimer_chi0,    opts%opts_c%use_sternheimer_chi0,    direction)
+      call sync_opt(opts%use_sternheimer_chi0_deweight, opts%opts_c%use_sternheimer_chi0_deweight, direction)
+      call sync_opt(opts%use_sternheimer_chi0_additive, opts%opts_c%use_sternheimer_chi0_additive, direction)
+      call sync_opt(opts%sternheimer_chi0_deweight_threshold, opts%opts_c%sternheimer_chi0_deweight_threshold, direction)
+      call sync_opt(opts%sternheimer_chi0_dir,    opts%opts_c%sternheimer_chi0_dir,    direction)
       call sync_opt(opts%rpa_headwing_mode,       opts%opts_c%rpa_headwing_mode,       direction)
       call sync_opt(opts%use_gpu, opts%opts_c%use_gpu, direction)
       call sync_opt(opts%linear_algorithm, opts%opts_c%linear_algorithm, direction)
@@ -1386,6 +1407,18 @@ contains
       opts%restart_from_dir = trim(restart_from_dir)
       call sync_opt(opts%restart_from_dir, opts%opts_c%restart_from_dir, SYNC_OPTS_F2C)
    end subroutine librpa_set_restart_from_dir
+
+   !> @brief Set the directory containing external Sternheimer chi0 response files.
+   !>
+   !> @param[in,out] opts Options structure.
+   !> @param[in]     dir  Path to directory containing Sternheimer chi0 v1 files.
+   subroutine librpa_set_sternheimer_chi0_dir(opts, dir)
+      implicit none
+      class(LibrpaOptions), intent(inout) :: opts
+      character(len=*), intent(in) :: dir
+      opts%sternheimer_chi0_dir = trim(dir)
+      call sync_opt(opts%sternheimer_chi0_dir, opts%opts_c%sternheimer_chi0_dir, SYNC_OPTS_F2C)
+   end subroutine librpa_set_sternheimer_chi0_dir
 
    !> @brief Initialize the global computing environment of LibRPA
    !>

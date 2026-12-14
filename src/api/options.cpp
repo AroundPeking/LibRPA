@@ -144,6 +144,11 @@ void librpa_init_options(LibrpaOptions *opts)
     opts->rpa_headwing_mode[LIBRPA_MAX_STRLEN - 1] = '\0';
     opts->sqrt_coulomb_threshold = 0.0e0;
     opts->read_sigc_mat_rf = LIBRPA_SWITCH_OFF;
+    opts->use_sternheimer_chi0 = LIBRPA_SWITCH_OFF;
+    opts->use_sternheimer_chi0_deweight = LIBRPA_SWITCH_OFF;
+    opts->use_sternheimer_chi0_additive = LIBRPA_SWITCH_OFF;
+    opts->sternheimer_chi0_deweight_threshold = 1.0e-4;
+    librpa_set_sternheimer_chi0_dir(opts, "");
 
     opts->libri_chi0_threshold_C = 0.0e0;
     opts->libri_chi0_threshold_G = 0.0e0;
@@ -180,6 +185,11 @@ void librpa_set_output_dir(LibrpaOptions *opts, const char *output_dir)
 void librpa_set_restart_from_dir(LibrpaOptions *opts, const char *restart_from_dir)
 {
     set_directory_option(opts->restart_from_dir, restart_from_dir, "restart_from_dir", true);
+}
+
+void librpa_set_sternheimer_chi0_dir(LibrpaOptions *opts, const char *dir)
+{
+    set_directory_option(opts->sternheimer_chi0_dir, dir, "sternheimer_chi0_dir", true);
 }
 
 LibrpaOptions librpa_int::resolve_linear_algebra_options(const LibrpaOptions& input)

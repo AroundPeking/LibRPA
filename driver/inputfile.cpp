@@ -835,6 +835,17 @@ void parse_inputfile_to_params(const std::string &fn)
         if (flag == 0) opts.read_sigc_mat_rf = get_switch(btmp);
     }
     parse_use_gpu(parser, opts.use_gpu);
+    _parse_switch(opts, use_sternheimer_chi0);
+    _parse_switch(opts, use_sternheimer_chi0_deweight);
+    _parse_switch(opts, use_sternheimer_chi0_additive);
+    _parse_double(opts, sternheimer_chi0_deweight_threshold);
+    if (!std::isfinite(opts.sternheimer_chi0_deweight_threshold) ||
+        opts.sternheimer_chi0_deweight_threshold < 0.0)
+        throw std::runtime_error(
+            "sternheimer_chi0_deweight_threshold must be finite and non-negative");
+    parser.parse_string("sternheimer_chi0_dir", stmp, flag);
+    if (flag == 0)
+        librpa_set_sternheimer_chi0_dir(&opts, stmp.c_str());
     if (get_last_assigned_value(parser, "linear_algorithm", stmp))
     {
         if (stmp != "scalapack" && stmp != "ddla")

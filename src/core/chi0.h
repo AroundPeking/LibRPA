@@ -198,6 +198,19 @@ public:
     double q_weight(const Vector3_Order<double> &q) const { return qpoint_view_.weights.at(q); }
     void free_chi0_q(const double freq, const Vector3_Order<double> q);
 
+    //! Fill chi0_q entries of one (frequency, q) from an externally computed
+    //! full-matrix response, e.g. a Sternheimer chi0 read from disk.
+    //!
+    //! atom_naux defines the per-atom block layout of full. Only the
+    //! upper-triangular atom pairs listed in atpairs are stored, mirroring the
+    //! distribution of the internal space-time build; consumers reconstruct
+    //! the Hermitian mirror blocks.
+    void set_chi0_q_from_full_matrix(double freq, const Vector3_Order<double> &q,
+                                     const std::vector<atpair_t> &atpairs,
+                                     const std::vector<int> &atom_naux,
+                                     const ComplexMatrix &full,
+                                     bool additive = false);
+
     void unfold_abfs_Wc(
         std::map<Vector3_Order<double>, ComplexMatrix> &sinvS,
         std::map<double, atom_mapping<std::map<Vector3_Order<double>, matrix_m<std::complex<double>>>>::pair_t_old> &Wc,

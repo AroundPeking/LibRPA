@@ -591,6 +591,52 @@ typedef struct
     //! Experimental
     LibrpaSwitch read_sigc_mat_rf;
 
+    //! Flag of building chi0 from external Sternheimer response files under
+    //! `sternheimer_chi0_dir` instead of the internal space-time method.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    LibrpaSwitch use_sternheimer_chi0;
+
+    //! Flag of de-weighting external Sternheimer response files from
+    //! \f$M(\mathbf{q}, i\omega) = V(\mathbf{q})\chi_0(\mathbf{q}, i\omega)V(\mathbf{q})\f$
+    //! back to \f$\chi_0 = V^{-1} M V^{-1}\f$ using the dataset bare Coulomb matrix `vq`.
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    LibrpaSwitch use_sternheimer_chi0_deweight;
+
+    //! Flag of adding external Sternheimer chi0 onto the internal space-time
+    //! chi0 instead of replacing it (used for partitioned complement-space
+    //! Delta-Sternheimer calculations, e.g., metals).
+    //! @par Default
+    //! false
+    //! @par Status
+    //! Experimental
+    LibrpaSwitch use_sternheimer_chi0_additive;
+
+    //! Eigenvalue threshold for filtered inversion of \f$V(\mathbf{q})\f$ when
+    //! `use_sternheimer_chi0_deweight` is enabled.
+    //! @par Default
+    //! 1.0e-4
+    //! @par Status
+    //! Experimental
+    double sternheimer_chi0_deweight_threshold;
+
+    //! Directory with external Sternheimer chi0 v1 response files named
+    //! `v1_sternheimer_chi0_iq_<iq>_ifreq_<if>_rank0.dat` and the q-point
+    //! manifest `v1_sternheimer_qpoints.dat` with rows `iq qx qy qz qweight`.
+    //! The manifest q vectors are matched against the dataset k-points modulo
+    //! reciprocal-lattice integers; response file frequencies must match the
+    //! generated imaginary-frequency grid.
+    //! @par Default
+    //! empty
+    //! @par Status
+    //! Experimental
+    char sternheimer_chi0_dir[LIBRPA_MAX_STRLEN];
+
     //! RPA Gamma correction mode: "qavg" keeps the current head/wing q-average,
     //! "head_only" replaces only the analytic head before the ordinary trace-log.
     char rpa_headwing_mode[LIBRPA_MAX_STRLEN];
@@ -824,6 +870,15 @@ void librpa_set_output_dir(LibrpaOptions *opts, const char *output_dir);
  * @param[in]     restart_from_dir Path to directory containing restart files. Empty uses output_dir.
  */
 void librpa_set_restart_from_dir(LibrpaOptions *opts, const char *restart_from_dir);
+
+/**
+ * @brief Set the directory with external Sternheimer chi0 response files.
+ *
+ * @param[in,out] opts Pointer to the options structure.
+ * @param[in]     dir  Path to directory containing Sternheimer chi0 v1 response
+ *                     files and the q-point manifest. Empty disables injection.
+ */
+void librpa_set_sternheimer_chi0_dir(LibrpaOptions *opts, const char *dir);
 
 /** QSGW runtime controls. Energies are Hartree unless a field says eV.
  * String and numeric values are copied when the task is created.

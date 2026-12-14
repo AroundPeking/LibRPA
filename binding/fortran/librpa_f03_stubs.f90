@@ -270,6 +270,16 @@ module librpa_f03
       logical :: use_2d_dielectric
       !> Experimental: read NAO correlation self-energy matrix in real-space/frequency form.
       logical :: read_sigc_mat_rf
+      !> Experimental: build chi0 from external Sternheimer chi0 v1 response files.
+      logical :: use_sternheimer_chi0
+      !> Experimental: de-weight external Sternheimer M = V chi0 V files back to chi0.
+      logical :: use_sternheimer_chi0_deweight
+      !> Experimental: add external Sternheimer chi0 onto internal chi0 instead of replacing it.
+      logical :: use_sternheimer_chi0_additive
+      !> Experimental: eigenvalue threshold for filtered V^{-1} during Sternheimer de-weighting.
+      real(dp) :: sternheimer_chi0_deweight_threshold
+      !> Experimental: directory holding external Sternheimer chi0 v1 response files.
+      character(len=LIBRPA_MAX_STRLEN) :: sternheimer_chi0_dir
       !> RPA Gamma correction mode: "qavg" or "head_only".
       character(len=LIBRPA_MAX_STRLEN) :: rpa_headwing_mode
       !> Threshold for eigenvalues when taking the square root of Coulomb matrices.
@@ -327,6 +337,7 @@ module librpa_f03
          procedure :: init => librpa_init_options
          procedure :: set_output_dir => librpa_set_output_dir
          procedure :: set_restart_from_dir => librpa_set_restart_from_dir
+         procedure :: set_sternheimer_chi0_dir => librpa_set_sternheimer_chi0_dir
    end type LibrpaOptions
 
    !> @brief High-level Fortran wrapper for LibRPA handler.
@@ -446,6 +457,17 @@ contains
       character(len=*), intent(in) :: restart_from_dir
       call error_on_call("librpa_set_restart_from_dir")
    end subroutine librpa_set_restart_from_dir
+
+   !> @brief Set the directory containing external Sternheimer chi0 response files.
+   !>
+   !> @param[in,out] opts Options structure.
+   !> @param[in]     dir  Path to directory containing Sternheimer chi0 v1 files.
+   subroutine librpa_set_sternheimer_chi0_dir(opts, dir)
+      implicit none
+      class(LibrpaOptions), intent(inout) :: opts
+      character(len=*), intent(in) :: dir
+      call error_on_call("librpa_set_sternheimer_chi0_dir")
+   end subroutine librpa_set_sternheimer_chi0_dir
 
    !> @brief Initialize the global computing environment of LibRPA
    !>

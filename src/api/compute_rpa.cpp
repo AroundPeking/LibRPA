@@ -13,6 +13,7 @@
 #include "dataset_helper.h"
 #include "options.h"
 #include "instance_manager.h"
+#include "sternheimer_chi0_inject.h"
 
 #include <string>
 
@@ -130,8 +131,20 @@ double librpa_get_rpa_correlation_energy(LibrpaHandler *h, const LibrpaOptions *
         use_shrink_abfs && !shrink_chi_from_full_abfs ? pds->basis_aux_shrink : pds->basis_aux;
     std::map<Vector3_Order<double>, ComplexMatrix> empty_sinvS;
     auto &sinvS_chi0 = shrink_chi_from_full_abfs ? pds->sinvS : empty_sinvS;
-    chi0.build(routing, opts.chi0_method, cs_data_chi0, pds->atpairs_local, basis_aux_chi0,
-               sinvS_chi0, pds->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
+    if (opts.use_sternheimer_chi0 == LIBRPA_SWITCH_ON)
+    {
+        if (opts.use_sternheimer_chi0_additive == LIBRPA_SWITCH_ON)
+        {
+            chi0.build(routing, opts.chi0_method, cs_data_chi0, pds->atpairs_local,
+                       basis_aux_chi0, sinvS_chi0, pds->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
+        }
+        librpa_int::inject_sternheimer_chi0(*pds, opts);
+    }
+    else
+    {
+        chi0.build(routing, opts.chi0_method, cs_data_chi0, pds->atpairs_local, basis_aux_chi0,
+                   sinvS_chi0, pds->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
+    }
     profiler.stop("chi0_build");
     export_ds_chi0(*pds, opts, routing, opts.chi0_method);
 

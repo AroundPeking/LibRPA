@@ -110,6 +110,16 @@ public:
     {
         ::librpa_set_restart_from_dir(this, restart_from_dir);
     }
+
+    /**
+     * @brief Set directory containing external Sternheimer chi0 response files.
+     *
+     * @param[in] dir   Path containing response files and q-point manifest.
+     */
+    void set_sternheimer_chi0_dir(const char *dir)
+    {
+        ::librpa_set_sternheimer_chi0_dir(this, dir);
+    }
 };
 
 /** Continue with explicit method and penalty options; otherwise the same contract. */

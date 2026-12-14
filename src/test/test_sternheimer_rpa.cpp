@@ -5,6 +5,7 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "../api/sternheimer_chi0_inject.h"
 #include "../core/dielecmodel.h"
 #include "../core/sternheimer_rpa.h"
 #include "../utils/constants.h"
@@ -448,6 +449,34 @@ void test_sternheimer_option53_non_leading_head_direction_matches_basis_rotation
     pi_rot_ho(0, 0) = (headwing.head(0, 0) + headwing.head(1, 1) + headwing.head(2, 2)) / 3.0;
     require_close(res_ho.integrand, librpa_int::compute_rpa_trace_log_integrand(pi_rot_ho), 1e-12);
 }
+
+void test_sternheimer_deweight_recovers_chi0_and_filters_small_modes()
+{
+    librpa_int::ComplexMatrix v(3, 3);
+    v(0, 0) = {5.0, 0.0};
+    v(1, 1) = {3.0, 0.0};
+    v(2, 2) = {1.0e-6, 0.0};
+    v(0, 1) = {0.4, 0.2};
+    v(1, 0) = std::conj(v(0, 1));
+
+    librpa_int::ComplexMatrix chi0_ref(3, 3);
+    chi0_ref(0, 0) = {-0.25, 0.0};
+    chi0_ref(1, 1) = {-0.40, 0.0};
+    chi0_ref(0, 1) = {0.05, -0.03};
+    chi0_ref(1, 0) = std::conj(chi0_ref(0, 1));
+    chi0_ref(2, 2) = {-0.75, 0.0};
+
+    const auto m = v * chi0_ref * v;
+    int retained = 0;
+    const auto chi0_out = librpa_int::deweight_sternheimer_response(v, m, 1.0e-4, &retained);
+    assert(retained == 2);
+    require_close(chi0_out(0, 0), chi0_ref(0, 0), 1.0e-12);
+    require_close(chi0_out(1, 1), chi0_ref(1, 1), 1.0e-12);
+    require_close(chi0_out(0, 1), chi0_ref(0, 1), 1.0e-12);
+    require_close(chi0_out(1, 0), chi0_ref(1, 0), 1.0e-12);
+    require_close(chi0_out(2, 2), {0.0, 0.0}, 1.0e-12);
+    require_close(chi0_out(0, 2), {0.0, 0.0}, 1.0e-12);
+}
 }  // namespace
 
 int main()
@@ -463,5 +492,6 @@ int main()
     test_sternheimer_qavg_matches_standard_rpa_headwing_average();
     test_sternheimer_strict_2d_qavg_integrates_radial_dependence();
     test_sternheimer_option53_non_leading_head_direction_matches_basis_rotation();
+    test_sternheimer_deweight_recovers_chi0_and_filters_small_modes();
     return 0;
 }
