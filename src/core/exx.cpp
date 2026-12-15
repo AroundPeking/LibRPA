@@ -673,10 +673,38 @@ void Exx::build(const LibrpaParallelRouting routing,
     std::optional<gdla::contractions::GW> exx_gdla;
     using SpinorExchange = gdla::contractions::PeriodicGW<cplxdb>;
     std::optional<SpinorExchange> exx_gdla_cplx;
+    const bool gdla_periodic = gdla_periodic_grid(pbc);
+    const bool exx_use_gpu = [&]() {
+        if (!use_gpu) return false;
+        if (const char* env = std::getenv("LIBRPA_EXX_GPU"))
+            return std::string_view(env) != "0";
+        return true;
+    }();
+    auto init_exx_gdla = [&](bool verbose) {
+        exx_gdla.emplace();
+        const auto naux = atbasis_abf.get_atom_nb_map<int>();
+        exx_gdla->use_gpu(exx_use_gpu);
+        gdla_gw_layout(*exx_gdla, atom_nw, naux, use_symmetry_exx,
+                       gdla_periodic || (exx_use_gpu && comm_h.nprocs > 1));
+        const auto setup = [&] {
+            exx_gdla->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+        };
+        if (gdla_periodic && exx_use_gpu)
+        {
+            const auto layout = setup_periodic_gpu_exx(*exx_gdla, setup, 0);
+            if (verbose)
+                printf_comm_root(comm_h, "LibGDLA periodic EXX layout=%s\n", layout.data());
+        }
+        else
+            setup();
+        if (verbose)
+            printf_comm_root(comm_h, "LibGDLA %s EXX backend=%s (%d MPI ranks)\n",
+                             gdla_periodic ? "periodic" : "Gamma", gdla_contraction_device(exx_use_gpu),
+                             comm_h.nprocs);
+    };
     if (routing == LIBRPA_ROUTING_LIBGDLA)
     {
-        const bool periodic = gdla_periodic_grid(pbc);
-        if (use_complex_exx_r && n_atoms > 0 && (periodic || gdla_gamma_grid(pbc)) &&
+        if (use_complex_exx_r && n_atoms > 0 && (gdla_periodic || gdla_gamma_grid(pbc)) &&
             (!use_symmetry_exx || gdla_output_sectors<SpinorExchange>))
         {
             exx_gdla_cplx.emplace(atom_nw, atbasis_abf.get_atom_nb_map<int>());
@@ -687,26 +715,9 @@ void Exx::build(const LibrpaParallelRouting routing,
         }
         else if (!use_complex_exx_r && n_atoms > 0 &&
                  (!use_symmetry_exx || gdla_output_sectors<gdla::contractions::GW>) &&
-                 (periodic || gdla_gamma_grid(pbc)))
+                 (gdla_periodic || gdla_gamma_grid(pbc)))
         {
-            exx_gdla.emplace();
-            const auto naux = atbasis_abf.get_atom_nb_map<int>();
-            exx_gdla->use_gpu(use_gpu);
-            gdla_gw_layout(*exx_gdla, atom_nw, naux, use_symmetry_exx,
-                           periodic || (use_gpu && comm_h.nprocs > 1));
-            const auto setup = [&] {
-                exx_gdla->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
-            };
-            if (periodic && use_gpu)
-            {
-                const auto layout = setup_periodic_gpu_exx(*exx_gdla, setup, 0);
-                printf_comm_root(comm_h, "LibGDLA periodic EXX layout=%s\n", layout.data());
-            }
-            else
-                setup();
-            printf_comm_root(comm_h, "LibGDLA %s EXX backend=%s (%d MPI ranks)\n",
-                             periodic ? "periodic" : "Gamma", gdla_contraction_device(use_gpu),
-                             comm_h.nprocs);
+            init_exx_gdla(true);
         }
         else
             throw LIBRPA_RUNTIME_ERROR("Requested LibGDLA EXX cannot handle this grid or symmetry layout");
@@ -1012,7 +1023,8 @@ void Exx::build(const LibrpaParallelRouting routing,
         else
 #endif
             exx_libri.set_Vs(V_libri, libri_threshold_V);
-        V_libri.clear();
+        if (!(exx_gdla && exx_use_gpu && n_spins > 1))
+            V_libri.clear();
     }
     release_free_mem();
     global::profiler.stop("build_real_space_exx_2_2");
@@ -1305,6 +1317,23 @@ void Exx::build(const LibrpaParallelRouting routing,
                 }
             }
         }
+#ifdef LIBRPA_USE_LIBGDLA
+        if (exx_gdla && exx_use_gpu && n_spins > 1)
+        {
+            if (isp + 1 < n_spins)
+            {
+                init_exx_gdla(false);
+                if (use_symmetry_exx)
+                    exx_gdla->set_symmetry(true, libri_irreducible_sector);
+                exx_gdla->set_Cs(Cs.data_libri, libri_threshold_C);
+                exx_gdla->set_Ws(V_libri, libri_threshold_V);
+            }
+            else
+            {
+                V_libri.clear();
+            }
+        }
+#endif
     }
 
     // debug, print the Hexx matrices

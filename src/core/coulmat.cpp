@@ -247,7 +247,6 @@ static atpair_R_mat_t accumulate_symmetry_abf_full_sector_vr(
     const bool return_ordered_atom_pair)
 {
     atpair_R_mat_t blocks_by_R_real;
-    atpair_R_cplx_mat_t blocks_by_R_complex;
     const auto atom_nabf = build_atom_nabf_map(basis_abf);
     const auto abf_layouts = basis_abf.build_species_basis_layouts(ctx.atom_to_type);
     if (!symmetry_species_layouts_match_atom_counts(abf_layouts, ctx.atom_to_type, atom_nabf))
@@ -257,16 +256,38 @@ static atpair_R_mat_t accumulate_symmetry_abf_full_sector_vr(
 
     const auto target_atom_pairs =
         build_symmetry_full_target_atom_pairs(atom_nabf, return_ordered_atom_pair);
-    for (const auto& atom_pair : target_atom_pairs)
+    // Keep the phase convention and symmetry rotation of each q-star member.
+    // Only the real part of V(R) is used, including on the direct fallback.
+    for (const auto& [i, j] : target_atom_pairs)
+        for (const auto& R : pbc.Rlist)
+            blocks_by_R_real[i][j][R] =
+                std::make_shared<matrix>(atom_nabf.at(i), atom_nabf.at(j));
+
+    auto add_member = [&](const Vector3_Order<double>& q,
+                          const symmetry_atom_block_matrix_map_t& blocks)
     {
-        const int n_i = static_cast<int>(atom_nabf.at(atom_pair.first));
-        const int n_j = static_cast<int>(atom_nabf.at(atom_pair.second));
         for (const auto& R : pbc.Rlist)
         {
-            blocks_by_R_complex[atom_pair.first][atom_pair.second][R] =
-                std::make_shared<ComplexMatrix>(n_i, n_j);
+            const auto phase = build_ft_vq_phase(pbc, q, R);
+            for (const auto& [i, row] : blocks)
+                for (const auto& [j, block] : row)
+                {
+                    auto& dst = *blocks_by_R_real.at(i).at(j).at(R);
+                    if (block.nr != dst.nr || block.nc != dst.nc)
+                        throw std::invalid_argument("Invalid EXX q-star block dimensions");
+                    for (std::size_t k = 0; k < dst.size; ++k)
+                        dst.c[k] += (block.c[k] * phase).real();
+                }
         }
-    }
+    };
+
+#ifdef LIBRPA_USE_FFTW
+    // A complete grid needs one complex matrix per q in place of the old
+    // complex accumulator per R. Stream partial R lists without staging q.
+    const bool stage_grid = pbc.Rlist.size() == ctx.count_kstar_members();
+    std::vector<Vector3_Order<double>> qs;
+    std::vector<symmetry_atom_block_matrix_map_t> members;
+#endif
 
     const auto full_grid_member_targets =
         build_symmetry_full_grid_kstar_member_kfrac_targets(ctx, pbc.kfrac_list);
@@ -323,33 +344,57 @@ static atpair_R_mat_t accumulate_symmetry_abf_full_sector_vr(
             }
 
             const Vector3_Order<double> q_internal{q_bz_target_frac * pbc.G};
-            for (const auto& atom_i_pair : rotated_blocks)
+#ifdef LIBRPA_USE_FFTW
+            if (stage_grid)
             {
-                for (const auto& atom_j_pair : atom_i_pair.second)
-                {
-                    for (const auto& R : pbc.Rlist)
-                    {
-                        const auto phase = build_ft_vq_phase(pbc, q_internal, R);
-                        *blocks_by_R_complex.at(atom_i_pair.first).at(atom_j_pair.first).at(R) +=
-                            atom_j_pair.second * phase;
-                    }
-                }
+                qs.push_back(q_internal);
+                members.emplace_back(std::move(rotated_blocks));
+                continue;
             }
+#endif
+            add_member(q_internal, rotated_blocks);
         }
     }
 
-    for (const auto& atom_i_pair : blocks_by_R_complex)
+#ifdef LIBRPA_USE_FFTW
+    if (!members.empty())
     {
-        for (const auto& atom_j_pair : atom_i_pair.second)
+        SpatialFFT fft(SpatialFFT::Kind::q_to_r, pbc.period_array, pbc.latvec, qs);
+        std::vector<SpatialFFT::QSource> src(qs.size());
+        std::vector<double*> dst(pbc.Rlist.size());
+        // Validate the R permutation before writing any output. A shifted
+        // or incomplete q mesh must keep the explicit phase sum.
+        if (!fft.q_to_r_real(pbc.Rlist, src, dst, 0))
         {
-            for (const auto& R_block : atom_j_pair.second)
-            {
-                blocks_by_R_real[atom_i_pair.first][atom_j_pair.first][R_block.first] =
-                    std::make_shared<matrix>(R_block.second->real());
-            }
+            for (std::size_t m = 0; m < members.size(); ++m)
+                add_member(qs[m], members[m]);
+            return blocks_by_R_real;
         }
+        for (const auto& [i, j] : target_atom_pairs)
+        {
+            auto& result = blocks_by_R_real.at(i).at(j);
+            const auto& shape = *result.at(pbc.Rlist.front());
+            for (std::size_t m = 0; m < members.size(); ++m)
+            {
+                dst[m] = result.at(pbc.Rlist[m])->c;
+                // Missing screened blocks contribute zero. Antiunitary
+                // conjugation is already included in the rotated operator.
+                src[m] = {nullptr, false};
+                const auto row = members[m].find(i);
+                if (row == members[m].end()) continue;
+                const auto it = row->second.find(j);
+                if (it == row->second.end()) continue;
+                const auto& block = it->second;
+                if (block.nr != shape.nr || block.nc != shape.nc)
+                    throw std::invalid_argument("Invalid EXX q-star block dimensions");
+                src[m].data = block.c;
+            }
+            if (!fft.q_to_r_real(pbc.Rlist, src, dst, shape.size))
+                throw std::logic_error("Validated EXX q-star FFT layout changed");
+        }
+        printf_comm_root(comm_h, "EXX symmetry V(q) -> V(R): FFTW (%zu grid points)\n", qs.size());
     }
-
+#endif
     return blocks_by_R_real;
 }
 
