@@ -101,6 +101,27 @@ public:
     cplxdb get_derivative(const cplxdb &x) const override;
 };
 
+// Finite-temperature Matsubara two-pole rational least-squares continuation
+// using Sanathanan-Koerner iterations on all supplied frequency nodes:
+//   Sigma_c(z) = (p0 + p1 * z) / (1 + q1 * z + q2 * z^2)
+// Low-order 2-pole representation avoids high-order spurious real-axis poles
+// on metallic Matsubara grids while preserving smooth wide-window dispersion.
+class AnalyContTwoPole : public AnalyCont
+{
+private:
+    cplxdb p0{0.0, 0.0};
+    cplxdb p1{0.0, 0.0};
+    cplxdb q1{0.0, 0.0};
+    cplxdb q2{0.0, 0.0};
+
+public:
+    AnalyContTwoPole(const std::vector<cplxdb> &xs, const std::vector<cplxdb> &data,
+                     int n_iter = 10, double weight_scale = 2.0);
+
+    cplxdb get(const cplxdb &x) const override;
+    cplxdb get_derivative(const cplxdb &x) const override;
+};
+
 class AnalyContAAA : public AnalyCont
 {
 private:

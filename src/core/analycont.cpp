@@ -5,6 +5,7 @@
 #include "analycont.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cassert>
 #include <cmath>
@@ -601,6 +602,178 @@ AnalyContPade::get_derivative(const cplxdb &x) const
                     / (denominator * denominator);
     }
     return finite_complex(dg[0]) ? dg[0] : evaluate_continuants(par_y, source_xs, x).second;
+}
+
+namespace
+{
+bool solve_complex_lstsq_4(const std::vector<std::array<cplxdb, 4>> &rows,
+                           const std::vector<cplxdb> &rhs,
+                           std::array<cplxdb, 4> &sol)
+{
+    const int m = static_cast<int>(rows.size());
+    constexpr int n = 4;
+    if (m < n) return false;
+
+    std::array<double, n> col_scale{};
+    for (int j = 0; j < n; ++j)
+    {
+        double norm2 = 0.0;
+        for (int i = 0; i < m; ++i) norm2 += std::norm(rows[i][j]);
+        col_scale[j] = norm2 > 0.0 ? std::sqrt(norm2) : 1.0;
+    }
+
+    std::vector<std::array<cplxdb, n>> R(m);
+    std::vector<cplxdb> b = rhs;
+    for (int i = 0; i < m; ++i)
+    {
+        for (int j = 0; j < n; ++j) R[i][j] = rows[i][j] / col_scale[j];
+    }
+
+    for (int k = 0; k < n; ++k)
+    {
+        double norm2 = 0.0;
+        for (int i = k; i < m; ++i) norm2 += std::norm(R[i][k]);
+        const double norm = std::sqrt(norm2);
+        if (!std::isfinite(norm) || norm < 1.0e-30) return false;
+
+        const cplxdb x0 = R[k][k];
+        const double abs_x0 = std::abs(x0);
+        const cplxdb phase = abs_x0 > 0.0 ? (x0 / abs_x0) : cplxdb{1.0, 0.0};
+        const cplxdb alpha = -phase * norm;
+
+        std::vector<cplxdb> v(m - k);
+        v[0] = x0 - alpha;
+        double v_norm2 = std::norm(v[0]);
+        for (int i = k + 1; i < m; ++i)
+        {
+            v[i - k] = R[i][k];
+            v_norm2 += std::norm(v[i - k]);
+        }
+        if (!std::isfinite(v_norm2) || v_norm2 < 1.0e-30) continue;
+
+        const double beta = 2.0 / v_norm2;
+        R[k][k] = alpha;
+        for (int i = k + 1; i < m; ++i) R[i][k] = {0.0, 0.0};
+
+        for (int j = k + 1; j < n; ++j)
+        {
+            cplxdb dot{0.0, 0.0};
+            for (int i = k; i < m; ++i) dot += std::conj(v[i - k]) * R[i][j];
+            for (int i = k; i < m; ++i) R[i][j] -= beta * v[i - k] * dot;
+        }
+        cplxdb dot_b{0.0, 0.0};
+        for (int i = k; i < m; ++i) dot_b += std::conj(v[i - k]) * b[i];
+        for (int i = k; i < m; ++i) b[i] -= beta * v[i - k] * dot_b;
+    }
+
+    for (int i = n - 1; i >= 0; --i)
+    {
+        cplxdb sum = b[i];
+        for (int j = i + 1; j < n; ++j) sum -= R[i][j] * sol[j];
+        if (std::abs(R[i][i]) < 1.0e-28 || !finite_complex(R[i][i])) return false;
+        sol[i] = sum / R[i][i];
+        if (!finite_complex(sol[i])) return false;
+    }
+
+    for (int j = 0; j < n; ++j) sol[j] /= col_scale[j];
+    return true;
+}
+}  // namespace
+
+AnalyContTwoPole::AnalyContTwoPole(const std::vector<cplxdb> &xs,
+                                   const std::vector<cplxdb> &data,
+                                   int n_iter, double weight_scale)
+{
+    const int n_data = static_cast<int>(xs.size());
+    if (n_data < 4 || xs.size() != data.size())
+        throw std::invalid_argument("Two-pole rational fit requires at least 4 matching data points");
+    for (int i = 0; i < n_data; ++i)
+    {
+        if (!finite_complex(xs[i]) || !finite_complex(data[i]))
+            throw std::invalid_argument("Two-pole source data must be finite");
+    }
+    source_xs = xs;
+    source_data = data;
+
+    double data_scale = 0.0;
+    for (const auto &v : data) data_scale = std::max(data_scale, std::abs(v));
+    if (data_scale == 0.0)
+    {
+        p0 = p1 = q1 = q2 = {0.0, 0.0};
+        return;
+    }
+
+    std::vector<double> wt(n_data);
+    for (int i = 0; i < n_data; ++i)
+    {
+        wt[i] = 1.0 / (1.0 + weight_scale * std::abs(xs[i].imag()));
+    }
+
+    std::vector<cplxdb> q_val(n_data, {1.0, 0.0});
+    std::vector<std::array<cplxdb, 4>> rows(n_data);
+    std::vector<cplxdb> rhs(n_data);
+    std::array<cplxdb, 4> best_sol{{data[0], {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}}};
+    bool has_valid = false;
+
+    const int iters = std::max(1, n_iter);
+    for (int it = 0; it < iters; ++it)
+    {
+        for (int i = 0; i < n_data; ++i)
+        {
+            const double scale = wt[i] / std::max(std::abs(q_val[i]), 1.0e-6);
+            const cplxdb z = xs[i];
+            const cplxdb f = data[i];
+            const cplxdb z2 = z * z;
+            rows[i][0] = {scale, 0.0};
+            rows[i][1] = scale * z;
+            rows[i][2] = -scale * f * z;
+            rows[i][3] = -scale * f * z2;
+            rhs[i] = scale * f;
+        }
+        std::array<cplxdb, 4> sol{};
+        if (!solve_complex_lstsq_4(rows, rhs, sol)) break;
+        best_sol = sol;
+        has_valid = true;
+        for (int i = 0; i < n_data; ++i)
+        {
+            const cplxdb z = xs[i];
+            q_val[i] = cplxdb{1.0, 0.0} + sol[2] * z + sol[3] * (z * z);
+        }
+    }
+
+    if (!has_valid)
+        throw AnalyContError("Two-pole Sanathanan-Koerner least-squares fit failed");
+
+    p0 = best_sol[0];
+    p1 = best_sol[1];
+    q1 = best_sol[2];
+    q2 = best_sol[3];
+}
+
+cplxdb AnalyContTwoPole::get(const cplxdb &x) const
+{
+    const cplxdb num = p0 + p1 * x;
+    const cplxdb den = cplxdb{1.0, 0.0} + q1 * x + q2 * (x * x);
+    if (!finite_complex(den) || std::abs(den) < 1.0e-30)
+        throw AnalyContError("Two-pole rational denominator is numerically singular");
+    const cplxdb val = num / den;
+    if (!finite_complex(val))
+        throw AnalyContError("Two-pole rational evaluation produced non-finite value");
+    return val;
+}
+
+cplxdb AnalyContTwoPole::get_derivative(const cplxdb &x) const
+{
+    const cplxdb num = p0 + p1 * x;
+    const cplxdb den = cplxdb{1.0, 0.0} + q1 * x + q2 * (x * x);
+    if (!finite_complex(den) || std::abs(den) < 1.0e-30)
+        throw AnalyContError("Two-pole rational denominator is numerically singular");
+    const cplxdb dnum = p1;
+    const cplxdb dden = q1 + 2.0 * q2 * x;
+    const cplxdb deriv = (dnum * den - num * dden) / (den * den);
+    if (!finite_complex(deriv))
+        throw AnalyContError("Two-pole rational derivative produced non-finite value");
+    return deriv;
 }
 
 namespace

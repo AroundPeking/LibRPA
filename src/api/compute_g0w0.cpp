@@ -184,6 +184,12 @@ std::unique_ptr<librpa_int::AnalyCont> make_gw_anacon(
     {
         if (anacon_grid.is_fd_matsubara && state_energy_offset_ha >= 0.0)
         {
+            if (opts.anacon_method == LIBRPA_ANACON_PADE && n_params_anacon < 0 &&
+                static_cast<int>(source_imagfreqs.size()) >= 4)
+            {
+                return std::make_unique<librpa_int::AnalyContTwoPole>(
+                    source_imagfreqs, source_data);
+            }
             // SparseIR fermionic grids for all-electron metals span 5-6 decades
             // (e.g. 0.003 Ha to >8000 Ha for core levels). Trimming the
             // ultra-high-frequency asymptotic tail relative to the target
