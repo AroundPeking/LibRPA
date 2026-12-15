@@ -1328,6 +1328,63 @@ void test_mgo_dense_kspace_rotation_matches_atom_block_rotation()
     }
 }
 
+void test_mgo_periodic_representatives()
+{
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({0.0, 0.5, 0.5,
+                    0.5, 0.0, 0.5,
+                    0.5, 0.5, 0.0});
+    std::vector<double> kvecs;
+    for (const auto& kfrac : build_uniform_kmesh_frac({8, 8, 8}))
+    {
+        const auto kvec = kfrac * pbc.G;
+        kvecs.insert(kvecs.end(), {kvec.x * TWO_PI, kvec.y * TWO_PI, kvec.z * TWO_PI});
+    }
+    pbc.set_kgrids_kvec(8, 8, 8, kvecs);
+    SymmetryContext ctx;
+    set_mgo_primitive_structure(ctx, {{0, 0}, {1, 1}},
+                                {{0, {0., 0., 0.}}, {1, {0.5, 0.5, 0.5}}});
+    add_mgo_fractional_symmetry_operations(ctx);
+    ctx.set_available();
+    ctx.build_periodic_mappings(pbc, pbc.Rlist);
+
+    // The raw finite image list has 214 seeds. A boundary rotation can
+    // wrap to a member already produced by an earlier seed.
+    auto explicit_images = ctx;
+    explicit_images.irreducible_sector =
+        build_symmetry_rspace_irreducible_sector(ctx, pbc.Rlist);
+    assert(explicit_images.count_irreducible_blocks() == 214);
+    symmetry_rspace_sector_stars_t reference;
+    build_symmetry_rspace_sector_stars(explicit_images, pbc.period, pbc.Rlist, reference);
+    assert(ctx.count_irreducible_blocks() == 110);
+    std::set<std::pair<atpair_t, Vector3_Order<int>>> targets;
+    std::size_t kept = 0;
+    for (const auto& pair : reference)
+        for (const auto& image : pair.second)
+        {
+            const auto& r = image.first;
+            const auto& stars = ctx.rspace_sector_stars.at(pair.first);
+            assert(ctx.irreducible_sector.at(pair.first).count({r.x, r.y, r.z}) == !image.second.empty());
+            if (image.second.empty())
+            {
+                assert(!stars.count(r));
+                continue;
+            }
+            ++kept;
+            const auto& actual = stars.at(r);
+            assert(actual.size() == image.second.size());
+            for (std::size_t i = 0; i < actual.size(); ++i)
+            {
+                const auto& a = actual[i];
+                const auto& b = image.second[i];
+                assert(a.full_atom_pair == b.full_atom_pair && a.full_R == b.full_R);
+                assert(a.operation_id == b.operation_id && a.isym == b.isym);
+                assert(targets.emplace(a.full_atom_pair, a.full_R).second);
+            }
+        }
+    assert(kept == 110 && targets.size() == 2048);
+}
+
 void test_mgo_k333_irreducible_sector_matches_single()
 {
     SymmetryContext ctx;
@@ -3112,6 +3169,7 @@ int main()
     test_equivalent_kpoint_gauge_respects_bloch_atom_phase_convention();
     test_glide_phase_with_equivalent_kpoint_labels();
     test_mgo_dense_kspace_rotation_matches_atom_block_rotation();
+    test_mgo_periodic_representatives();
     test_mgo_k333_irreducible_sector_matches_single();
     test_rspace_sector_star_member_isym_maps_full_to_ir_r();
     test_supercell_coset_symmetry_falls_back_from_rspace_reduction();

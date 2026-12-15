@@ -90,6 +90,7 @@ module librpa_f03
    integer, parameter, public :: LIBRPA_ROUTING_RTAU = 0              !< Real-space tau decomposition
    integer, parameter, public :: LIBRPA_ROUTING_ATOMPAIR = 1          !< Atom-pair parallelization
    integer, parameter, public :: LIBRPA_ROUTING_LIBRI = 2             !< Use LibRI for RI basis
+   integer, parameter, public :: LIBRPA_ROUTING_LIBGDLA = 3           !< Use LibGDLA contractions
    !> @}
 
    !> @name Time-frequency grid types
@@ -229,7 +230,7 @@ module librpa_f03
       integer(c_int) :: istate_ref_hedin_shift
       real(c_double) :: sf_gf_omega_shift
       real(c_double) :: sf_sigc_omega_shift
-      integer(c_int) :: use_gpu_replace_scalapack
+      integer(c_int) :: use_gpu
       character(kind=c_char, len=1) :: linear_algorithm(LIBRPA_MAX_STRLEN)
       character(kind=c_char, len=1) :: eigensolver_method(LIBRPA_MAX_STRLEN)
       integer(c_int) :: replace_w_head
@@ -386,7 +387,7 @@ module librpa_f03
       !> Broadening/shift used for correlation self-energy in spectral-function output, in Hartree.
       real(dp) :: sf_sigc_omega_shift
       !> Experimental: GPU screened-Coulomb, EXX, self-energy and mean-field operations.
-      logical :: use_gpu_replace_scalapack
+      logical :: use_gpu
       !> Distributed screened-Coulomb matrix operations: scalapack or ddla.
       character(len=LIBRPA_MAX_STRLEN) :: linear_algorithm
       !> Distributed Coulomb eigensolver: scalapack, ddla or elpa.
@@ -1323,7 +1324,7 @@ contains
       call sync_opt(opts%rpa_headwing_body_start, opts%opts_c%rpa_headwing_body_start, direction)
       call sync_opt(opts%read_sigc_mat_rf,        opts%opts_c%read_sigc_mat_rf,        direction)
       call sync_opt(opts%rpa_headwing_mode,       opts%opts_c%rpa_headwing_mode,       direction)
-      call sync_opt(opts%use_gpu_replace_scalapack, opts%opts_c%use_gpu_replace_scalapack, direction)
+      call sync_opt(opts%use_gpu, opts%opts_c%use_gpu, direction)
       call sync_opt(opts%linear_algorithm, opts%opts_c%linear_algorithm, direction)
       call sync_opt(opts%eigensolver_method, opts%opts_c%eigensolver_method, direction)
       call sync_opt(opts%sqrt_coulomb_threshold,  opts%opts_c%sqrt_coulomb_threshold,  direction)
@@ -2229,7 +2230,7 @@ contains
          case (LIBRPA_ROUTING_AUTO)
          case (LIBRPA_ROUTING_RTAU)
          case (LIBRPA_ROUTING_ATOMPAIR)
-         case (LIBRPA_ROUTING_LIBRI)
+         case (LIBRPA_ROUTING_LIBRI, LIBRPA_ROUTING_LIBGDLA)
          case default
             write(*,*) "Invalid routing parameter:", routing
             error stop

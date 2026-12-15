@@ -381,7 +381,7 @@ void read_ri(const string &dir_path, librpa::ParallelRouting &routing, bool hart
                     use_shrink_abfs);
         profiler.stop("driver_read_Vq");
     }
-    else if (routing == LIBRPA_ROUTING_LIBRI)
+    else if (librpa_int::uses_libri_layout(routing))
     {
         lib_printf_root("Evenly distributed Cs and V for LibRI\n");
         profiler.start("driver_read_Cs");
@@ -591,7 +591,7 @@ void read_headwing_input(const string &dir_path, bool need_wing,
         read_scf_occ_eigenvalues(bundle_dir + "band_out", mf, use_spinor_wfc,
                                   target_to_source_ik, static_cast<int>(kfrac_bundle.size()));
         const bool direct_headwing_kblacs_2d =
-            use_kpara_eigvec && driver::opts.parallel_routing == LIBRPA_ROUTING_LIBRI;
+            use_kpara_eigvec && librpa_int::uses_libri_layout(driver::opts.parallel_routing);
         std::vector<int> iks_headwing_eigvec_this;
         if (use_kpara_eigvec && !direct_headwing_kblacs_2d &&
             pds->scfk_blacs_ctxt.is_initialized())
@@ -888,7 +888,7 @@ void read_stru(const std::string &file_path)
 void read_band_meanfield_data(const string &dir_path)
 {
     if (!driver::get_bool(driver::opts.use_kpara_scf_eigvec) ||
-        driver::opts.parallel_routing != LIBRPA_ROUTING_LIBRI)
+        !librpa_int::uses_libri_layout(driver::opts.parallel_routing))
     {
         auto ctx = driver_reader_context();
         librpa::reader::read_band_meanfield_data(ctx, dir_path);
@@ -913,7 +913,7 @@ void read_band_meanfield_data(const string &dir_path)
 
     const bool direct_kblacs_2d =
         driver::get_bool(driver::opts.use_kpara_scf_eigvec) &&
-        driver::opts.parallel_routing == LIBRPA_ROUTING_LIBRI;
+        librpa_int::uses_libri_layout(driver::opts.parallel_routing);
     if (driver::get_bool(driver::opts.use_kpara_scf_eigvec) && !direct_kblacs_2d)
     {
         for (int ik = 0; ik < driver::n_kpoints_band; ik++)
@@ -1662,7 +1662,7 @@ int read_eigenvector(const std::string &dir_path)
     auto ctx = driver_reader_context();
     auto pds = librpa_int::api::get_dataset_instance(driver::h.get_c_handler());
     const bool direct_kblacs_2d = driver::get_bool(driver::opts.use_kpara_scf_eigvec) &&
-                                  driver::opts.parallel_routing == LIBRPA_ROUTING_LIBRI;
+                                  librpa_int::uses_libri_layout(driver::opts.parallel_routing);
     if (direct_kblacs_2d)
     {
         librpa_int::global::profiler.start("driver_read_eigenvector_kblacs_2d");

@@ -676,6 +676,57 @@ static MeanField build_two_atom_full_bz_meanfield_from_kstar(bool time_reversal)
     return mf_full;
 }
 
+static void test_gf_full_grid_representatives(bool antiunitary)
+{
+    if (size_global != 1 && size_global != 2 && size_global != 4) return;
+    // Two ranks at most per grid. Exercise a rank owning R but no source k.
+    MPI_Comm comm;
+    MPI_Comm_split(MPI_COMM_WORLD, myid_global / 2, myid_global, &comm);
+    {
+        KPointBlacsProcessShape shape(std::min(size_global, 2), 1, false);
+        KPointBlacsParallelContext context(shape, comm, 2);
+        auto ctx = build_two_atom_swap_kstar_context();
+        ctx.kstars.front().members.back().time_reversal = antiunitary;
+        AtomicBasis basis(std::vector<size_t>{1, 1});
+        basis.set_l_shells({{0}, {0}});
+        PeriodicBoundaryData pbc;
+        const std::vector<Vector3_Order<double>> ks{{0., 0., 0.}, {0.5, 0., 0.}};
+        const std::vector<Vector3_Order<int>> Rs{{0, 0, 0}, {1, 0, 0}};
+        const std::vector<double> taus{-0.25, 0.25};
+        auto mf = build_two_atom_full_bz_meanfield_from_kstar(antiunitary);
+        const auto direct = mf.get_gf_cplx_imagtimes_Rs(0, 0, 0, ks, taus, Rs);
+        const auto desc = context.create_array_desc(2, 2);
+        const auto compare = [&](const auto &expected) {
+            const auto result = get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
+                0, 0, 0, mf, ks, taus, Rs, context, desc, desc, ctx, pbc, basis);
+            for (double tau : taus)
+                for (const auto &r : Rs)
+                    for (int i = 0; i < 2; ++i)
+                        for (int j = 0; j < 2; ++j)
+                            assert(std::abs(result.at(tau).at(r)(i, j)
+                                            - expected.at(tau).at(r)(i, j)) < 1e-12);
+        };
+        assert(symmetry_allows_gf_reuse(mf, ctx, ks));
+        mf.get_eigenvals()[0](1, 0) += 0.01;
+        assert(!symmetry_allows_gf_reuse(mf, ctx, ks));
+        mf.get_eigenvals()[0](1, 0) = mf.get_eigenvals()[0](0, 0);
+        mf.get_weight()[0](1, 0) = 0.5;
+        assert(!symmetry_allows_gf_reuse(mf, ctx, ks));
+        mf.get_weight()[0](1, 0) = 1.0;
+        compare(direct);
+        // With equivalent spectra the second wavefunction is never read.
+        mf.get_eigenvectors()[0][0][1](0, 0) += cplxdb{0.3, 0.2};
+        compare(direct);
+        // Breaking the virtual spectrum requires a second source for
+        // the pair. Its own Bloch phase and antiunitary map must cancel.
+        mf.get_eigenvals()[0](1, 1) += 0.01;
+        assert(symmetry_allows_gf_reuse(mf, ctx, ks));
+        compare(get_gf_cplx_imagtimes_Rs_kblacs_para(
+            0, 0, 0, mf, ks, taus, Rs, context, desc, desc));
+    }
+    MPI_Comm_free(&comm);
+}
+
 static void test_dmat_gf_kblacs_reduced_kstar_matches_full_bz_fourier(
     bool masked = false, bool exclude_lowest = false, bool time_reversal = false)
 {
@@ -1288,6 +1339,8 @@ int main (int argc, char *argv[])
     test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc();
     test_gf_cplx_imagtimes_Rs_kblacs_para_full_wfc(true);
     test_dm_gf_kblacs_para_redistributed_full_wfc();
+    test_gf_full_grid_representatives(false);
+    test_gf_full_grid_representatives(true);
     test_dmat_kblacs_reduced_kstar_matches_symmetry_restore();
     test_dmat_gf_kblacs_reduced_kstar_matches_full_bz_fourier();
     test_dmat_gf_kblacs_reduced_kstar_matches_full_bz_fourier(false, false, true);

@@ -72,7 +72,7 @@ typedef enum
 } LibrpaRshCoeff;
 
 /** Number of parallel routing types available. */
-#define LIBRPA_ROUTING_COUNT 5
+#define LIBRPA_ROUTING_COUNT 6
 
 /**
  * @brief Parallel routing strategy for distributed memory calculations.
@@ -86,6 +86,7 @@ typedef enum
     LIBRPA_ROUTING_RTAU = 0,              ///< Real-space tau (time) decomposition
     LIBRPA_ROUTING_ATOMPAIR = 1,          ///< Atom-pair parallelization
     LIBRPA_ROUTING_LIBRI = 2,             ///< Use LibRI for RI basis operations
+    LIBRPA_ROUTING_LIBGDLA = 3,           ///< Use LibGDLA contractions with the LibRI tensor layout
 } LibrpaParallelRouting;
 
 /** Number of time/frequency grid types available. */

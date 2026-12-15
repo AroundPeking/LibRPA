@@ -313,7 +313,7 @@ void check_density(int nspin, int nspinor, bool replicated, bool kblacs)
 }
 // An even-mesh boundary needs opposite BvK images. The closed-form Hartree
 // values are H(0)=1.026, H(1/2)=0.2052 and H(1/4)=their mean.
-void check_even_mesh(const MpiCommHandler& comm)
+void check_even_mesh(const MpiCommHandler& comm, LibrpaParallelRouting route, bool gpu)
 {
     AtomicBasis basis{std::vector<std::size_t>{1}};
     PeriodicBoundaryData pbc;
@@ -343,7 +343,7 @@ void check_even_mesh(const MpiCommHandler& comm)
         const AtomPairBvKRemap<atom_t> remap(positions, pbc.Rlist, pbc.period, pbc.latvec,
                                              convention);
         const auto result =
-            compute_hartree_ao_k(basis, basis, cs, metric, pbc, density, comm, &points, remap);
+            compute_hartree_ao_k(basis, basis, cs, metric, pbc, density, comm, &points, remap, route, gpu);
         for (int k = 0; k != 3; ++k)
             require(std::abs(result.at(k)(0, 0) - (k == 0   ? 1.026
                                                    : k == 1 ? 0.2052
@@ -364,7 +364,10 @@ int main(int argc, char** argv)
     try
     {
         const auto& comm = global::mpi_comm_global_h;
-        check_even_mesh(comm);
+        const bool gpu = argc > 2 && std::string(argv[2]) == "--gpu";
+        const auto route = argc > 1 && std::string(argv[1]) == "--gdla" ?
+                               LIBRPA_ROUTING_LIBGDLA : LIBRPA_ROUTING_LIBRI;
+        check_even_mesh(comm, route, gpu);
         double error = 0.0;
         for (double shift : {0.0, 1.0 / 6.0})
         {
@@ -372,7 +375,7 @@ int main(int argc, char** argv)
             const auto reference = finite_supercell_reference(fixture);
             const auto cs = fixture.distributed_cs(comm);
             const auto actual = compute_hartree_ao_k(fixture.ao, fixture.aux, cs, fixture.metric,
-                                                     fixture.pbc, fixture.density, comm);
+                                                     fixture.pbc, fixture.density, comm, nullptr, {}, route, gpu);
             double norm = 0.0;
             for (int k = 0; k != nk; ++k)
             {
@@ -381,7 +384,7 @@ int main(int argc, char** argv)
                     norm = std::max(norm, std::abs(reference[k].ptr()[n]));
             }
             require(norm > 1e-4, "Hartree oracle fixture is accidentally zero");
-            require(error < 2e-12, "LibRI Hartree differs from finite-supercell AO ERI oracle");
+            require(error < 2e-12, "Hartree differs from finite-supercell AO ERI oracle");
             std::vector<Vector3_Order<double>> targets = fixture.pbc.kfrac_list;
             targets.push_back({0.173, 0.0, 0.0});
             targets.push_back({-0.219, 0.0, 0.0});
@@ -396,7 +399,7 @@ int main(int argc, char** argv)
                                                      convention);
                 const auto path =
                     compute_hartree_ao_k(fixture.ao, fixture.aux, cs, fixture.metric, fixture.pbc,
-                                         fixture.density, comm, &targets, remap);
+                                         fixture.density, comm, &targets, remap, route, gpu);
                 for (std::size_t k = 0; k != targets.size(); ++k)
                 {
                     // Independent three-point cardinal trigonometric interpolant
@@ -428,7 +431,7 @@ int main(int argc, char** argv)
             std::vector<Matz> zero;
             for (int k = 0; k != nk; ++k) zero.emplace_back(nao, nao, MAJOR::COL);
             const auto zero_result = compute_hartree_ao_k(fixture.ao, fixture.aux, cs,
-                                                          fixture.metric, fixture.pbc, zero, comm);
+                                                          fixture.metric, fixture.pbc, zero, comm, nullptr, {}, route, gpu);
             for (int k = 0; k != nk; ++k)
                 require(matrix_error(zero_result.at(k), zero[k]) < 1e-15,
                         "Zero Hartree feedback changed the reference");

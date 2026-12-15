@@ -87,6 +87,7 @@ module librpa_f03
    integer, parameter, public :: LIBRPA_ROUTING_RTAU = 0              !< Real-space tau decomposition
    integer, parameter, public :: LIBRPA_ROUTING_ATOMPAIR = 1          !< Atom-pair parallelization
    integer, parameter, public :: LIBRPA_ROUTING_LIBRI = 2             !< Use LibRI for RI basis
+   integer, parameter, public :: LIBRPA_ROUTING_LIBGDLA = 3           !< Use LibGDLA contractions
    !> @}
 
    !> @name Time-frequency grid types
@@ -256,7 +257,7 @@ module librpa_f03
       !> Broadening/shift used for correlation self-energy in spectral-function output, in Hartree.
       real(dp) :: sf_sigc_omega_shift
       !> Experimental: GPU screened-Coulomb, EXX, self-energy and mean-field operations.
-      logical :: use_gpu_replace_scalapack
+      logical :: use_gpu
       !> Distributed screened-Coulomb matrix operations: scalapack or ddla.
       character(len=LIBRPA_MAX_STRLEN) :: linear_algorithm
       !> Distributed Coulomb eigensolver: scalapack, ddla or elpa.

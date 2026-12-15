@@ -144,7 +144,7 @@ void check_rank_one(const std::string& method, bool gpu, bool real, double power
         librpa_init_options(&opts);
         std::strncpy(opts.eigensolver_method, method.c_str(), LIBRPA_MAX_STRLEN);
         std::strncpy(opts.linear_algorithm, linear.c_str(), LIBRPA_MAX_STRLEN);
-        opts.use_gpu_replace_scalapack = gpu ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+        opts.use_gpu = gpu ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
         initialize_ds_global_ddla(ds, opts);
         const auto handle = gpu ? ds.blacs_h.ddla_handle : ds.blacs_h.ddla_cpu_handle;
         initialize_ds_global_ddla(ds, opts);

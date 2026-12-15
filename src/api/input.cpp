@@ -115,7 +115,7 @@ void set_lri_coeff_impl(LibrpaHandler* h, LibrpaParallelRouting routing, int I, 
     if (pds->basis_wfc[I] != as_size(nbasis_i) || pds->basis_wfc[J] != as_size(nbasis_j))
         throw LIBRPA_RUNTIME_ERROR("LRI coefficient wave-function dimension is inconsistent with target basis");
 
-    if (routing == LIBRPA_ROUTING_LIBRI)
+    if (uses_libri_layout(routing))
     {
         const std::array<int, 3> Ra{R[0], R[1], R[2]};
         auto data = std::make_shared<std::valarray<double>>(cs_size);

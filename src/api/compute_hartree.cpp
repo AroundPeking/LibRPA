@@ -44,7 +44,8 @@ void librpa_compute_hartree_ao(LibrpaHandler* handler, const LibrpaOptions* opti
     const auto& basis = shrink ? dataset->basis_aux_shrink : dataset->basis_aux;
     const auto& coefficients = shrink ? dataset->cs_data_shrink : dataset->cs_data;
     const auto result = librpa_int::compute_hartree_ao_k(
-        dataset->basis_wfc, basis, coefficients, metric, dataset->pbc, density, dataset->comm_h);
+        dataset->basis_wfc, basis, coefficients, metric, dataset->pbc, density, dataset->comm_h,
+        nullptr, {}, options->parallel_routing, options->use_gpu == LIBRPA_SWITCH_ON);
     for (int k = 0; k < n_kpoints; ++k)
         for (int i = 0; i < n_aos; ++i)
             for (int j = 0; j < n_aos; ++j)

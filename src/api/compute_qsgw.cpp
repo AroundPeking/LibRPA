@@ -67,7 +67,7 @@ LocalizedMatrix decode_localized(const LibrpaLocalizedOperator& source, int dime
 }
 Cs_LRI decode_hartree_lri(const LibrpaQsgwInput& source, const AtomicBasis& basis_wfc)
 {
-#ifndef LIBRPA_LIBRI_HAS_HARTREE
+#if !defined(LIBRPA_LIBRI_HAS_HARTREE) && !defined(LIBRPA_USE_LIBGDLA)
     (void)source;
     (void)basis_wfc;
     throw LIBRPA_INVALID_ARGUMENT(
@@ -188,7 +188,7 @@ LibrpaQsgwTask* librpa_create_qsgw_task(LibrpaHandler* handler, const LibrpaOpti
             input.interband_velocity = controls->interband_velocity != 0;
             input.expand_ibz = controls->expand_ibz != 0;
             input.qsgw_update_hartree = controls->update_hartree != 0;
-#ifndef LIBRPA_LIBRI_HAS_HARTREE
+#if !defined(LIBRPA_LIBRI_HAS_HARTREE) && !defined(LIBRPA_USE_LIBGDLA)
             if (input.qsgw_update_hartree)
                 throw LIBRPA_INVALID_ARGUMENT(
                     "QSGW Hartree feedback requires LibRI Hartree support");

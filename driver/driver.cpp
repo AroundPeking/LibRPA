@@ -438,7 +438,7 @@ std::string format_runtime_options(const librpa::Options &opts) noexcept
             bool_pair(output_abacus_gw_gf),
             bool_pair(use_shrink_abfs),
             bool_pair(use_shrink_chi),
-            bool_pair(use_gpu_replace_scalapack),
+            bool_pair(use_gpu),
             bool_pair(use_kpara_scf_eigvec),
             bool_pair(read_sigc_mat_rf),
             bool_pair(output_gw_sigc_ks_kf),
@@ -543,6 +543,7 @@ LibrpaParallelRouting get_parallel_routing(const std::string& routing_str_low)
     if (routing_str_low == "rtau") return LIBRPA_ROUTING_RTAU;
     if (routing_str_low == "atompair") return LIBRPA_ROUTING_ATOMPAIR;
     if (routing_str_low == "libri") return LIBRPA_ROUTING_LIBRI;
+    if (routing_str_low == "libgdla") return LIBRPA_ROUTING_LIBGDLA;
     throw std::runtime_error("Unknown parallel routing string: " + routing_str_low);
 }
 
@@ -552,6 +553,7 @@ std::string get_routing_string(LibrpaParallelRouting routing)
     if (routing == LIBRPA_ROUTING_ATOMPAIR) return "atompair";
     if (routing == LIBRPA_ROUTING_RTAU) return "rtau";
     if (routing == LIBRPA_ROUTING_LIBRI) return "libri";
+    if (routing == LIBRPA_ROUTING_LIBGDLA) return "libgdla";
     return "unset";
 }
 

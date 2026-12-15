@@ -266,12 +266,12 @@ void initialize_ds_global_ddla(Dataset &ds, const LibrpaOptions &opts)
 {
 #ifdef LIBRPA_USE_DDLA
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
-    if (opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON)
+    if (opts.use_gpu == LIBRPA_SWITCH_ON)
     {
         ds.blacs_h.init_ddla_handle(ddla::DdlaBackend::GPU);
     }
 #endif
-    if (opts.use_gpu_replace_scalapack != LIBRPA_SWITCH_ON &&
+    if (opts.use_gpu != LIBRPA_SWITCH_ON &&
         (std::strncmp(opts.linear_algorithm, "ddla", sizeof("ddla")) == 0 ||
          std::strncmp(opts.eigensolver_method, "ddla", sizeof("ddla")) == 0))
         ds.blacs_h.init_ddla_handle(ddla::DdlaBackend::CPU);
@@ -341,7 +341,7 @@ void initialize_ds_atpairs_local(Dataset &ds, LibrpaParallelRouting routing)
             "internal error: routing should be decided before initialize_ds_atpairs_local, not "
             "AUTO");
     }
-    else if (routing == LIBRPA_ROUTING_ATOMPAIR || routing == LIBRPA_ROUTING_LIBRI)
+    else if (routing == LIBRPA_ROUTING_ATOMPAIR || uses_libri_layout(routing))
     {
         auto tri_local_atpair = librpa_int::dispatch_upper_triangular_tasks(
             n_atoms, ds.blacs_h.myid, ds.blacs_h.nprows, ds.blacs_h.npcols, ds.blacs_h.myprow,

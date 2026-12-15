@@ -56,7 +56,9 @@ typedef struct
 
     //! Scheme of parallelization.
     /*!
-     * Available driver values: `auto`, `atompair`, `rtau`, `libri`.
+     * Available driver values: `auto`, `atompair`, `rtau`, `libri`, `libgdla`.
+     * With an enabled LibGDLA build, `libgdla` selects LibGDLA for supported
+     * real Gamma-point chi0 and GW contractions and uses the LibRI tensor layout.
      *
      * @par Default
      * LIBRPA_ROUTING_AUTO
@@ -473,19 +475,21 @@ typedef struct
     //! Experimental
     double sf_sigc_omega_shift;
 
-    //! GPU acceleration of screened Coulomb, EXX, self-energy and mean-field matrix operations.
+    //! GPU acceleration of RI tensor contractions and supported distributed matrix operations.
     //! For screened Coulomb, selects the distributed Wc route and promotes
     //! ScaLAPACK linear operations to DDLA and ScaLAPACK eigenvectors to ELPA
-    //! (DDLA when ELPA is not built). Requires a CUDA/HIP build.
+    //! (DDLA when ELPA is not built). Requires a CUDA/HIP build. LibRI GPU
+    //! contractions also require LIBRPA_USE_LIBRI_GPU=ON.
+    //! The legacy driver key use_gpu_replace_scalapack is accepted as an alias.
     //! @par Default
     //! Build-dependent: true when a CUDA/HIP build detects a device, false otherwise.
     //! @par Status
     //! Experimental
-    LibrpaSwitch use_gpu_replace_scalapack;
+    LibrpaSwitch use_gpu;
 
     //! Distributed screened-Coulomb matrix operations: scalapack or ddla.
     //! ScaLAPACK selection uses local BLAS/LAPACK on a one-rank host grid.
-    //! DDLA uses CPU arrays when use_gpu_replace_scalapack is false.
+    //! DDLA uses CPU arrays when use_gpu is false.
     //! Unbuilt CPU DDLA falls back to ScaLAPACK.
     //! @par Default
     //! scalapack
@@ -495,7 +499,7 @@ typedef struct
 
     //! Eigensolver for distributed Coulomb matrix powers: scalapack, ddla, or elpa.
     //! Unbuilt DDLA/ELPA choices fall back to ScaLAPACK. CPU-only DDLA uses CPU;
-    //! use_gpu_replace_scalapack selects CPU or GPU execution.
+    //! use_gpu selects CPU or GPU execution.
     //! Replaces use_elpa_sqrt_coulomb. Recompile C and Fortran clients after this ABI change.
     //! @par Default
     //! Build-dependent: elpa with `LIBRPA_USE_ELPA`, scalapack otherwise.

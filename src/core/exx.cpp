@@ -39,8 +39,11 @@
 #include "pbc.h"
 #include "utils_atomic_basis_blacs.h"
 #ifdef LIBRPA_USE_LIBRI
-#ifndef __GPU_RI
-#include <RI/parallel/Parallel_LRI_Equally_Weighted.h>
+#include "../utils/libri_contraction_device.h"
+#ifdef LIBRPA_USE_LIBGDLA
+#include <optional>
+#include <gdla/contractions.hpp>
+#include "gdla_backend.h"
 #endif
 #include <RI/physics/Exx.h>
 #include "../utils/libri_output_filter.h"
@@ -51,6 +54,25 @@
 
 namespace librpa_int
 {
+
+#ifdef LIBRPA_USE_LIBGDLA
+// Older LibGDLA packages select their periodic layout through the environment.
+template <class Solver, class Setup>
+static auto setup_periodic_gpu_exx(Solver &solver, Setup setup, int)
+    -> decltype(solver.prefer_compact_gpu(), solver.uses_compact_gpu(), std::string_view{})
+{
+    solver.prefer_compact_gpu();
+    setup();
+    return solver.uses_compact_gpu() ? "compact" : "regular";
+}
+
+template <class Solver, class Setup>
+static std::string_view setup_periodic_gpu_exx(Solver &, Setup setup, long)
+{
+    setup();
+    return "package default";
+}
+#endif
 
 static void add_phase_weighted_exx_ijk(const Vector3_Order<int>& R_bvk,
                                        const Vector3_Order<double>& kfrac_ik,
@@ -587,13 +609,14 @@ void Exx::write_rspace_matrices_binary() const
 void Exx::build(const LibrpaParallelRouting routing,
                 const AtomicBasis &atbasis_abf, const Cs_LRI &Cs,
                 const atpair_R_mat_t &coul_mat,
-                const bool coul_mat_is_replicated)
+                const bool coul_mat_is_replicated,
+                [[maybe_unused]] bool use_gpu)
 {
     using std::endl;
     using global::profiler;
     using global::ofs_myid;
 
-    assert(routing == LIBRPA_ROUTING_LIBRI);
+    assert(uses_libri_layout(routing));
 
     if (this->is_rspace_built_)
     {
@@ -610,46 +633,20 @@ void Exx::build(const LibrpaParallelRouting routing,
     const bool use_complex_exx_r = n_spinor > 1 ? true : false;
 
 #ifdef LIBRPA_USE_LIBRI
-    if (comm_h.is_root())
-    {
-        global::lib_printf("Computing EXX orbital energy using LibRI\n");
-    }
     comm_h.barrier();
 
     // Use either one
+#ifndef LIBRPA_USE_LIBGDLA
+    if (routing == LIBRPA_ROUTING_LIBGDLA)
+        throw LIBRPA_RUNTIME_ERROR("LibGDLA EXX requires LIBRPA_USE_LIBGDLA=ON");
+#endif
     RI::Exx<int, int, 3, double> exx_libri;
     RI::Exx<int, int, 3, cplxdb> exx_libri_cplx;
-#ifdef __GPU_RI
-    exx_libri.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-    exx_libri_cplx.lri.cal_mode = RI::LRI_Cal_Mode::GPU;
-#elif defined(LIBRPA_LIBRI_HAS_FINE_GRAINED_LOCK)
-    exx_libri.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-    exx_libri_cplx.lri.cal_mode = RI::LRI_Cal_Mode::CPU_fine_grained_lock;
-#endif
 
     std::map<int,std::array<double,3>> atoms_pos;
     for (int i = 0; i < n_atoms; i++)
         atoms_pos.insert(std::pair<int, std::array<double, 3>>{i, {0, 0, 0}});
     const auto atom_nw = atbasis_wfc.get_atom_nb_map<int>();
-
-    if (use_complex_exx_r)
-    {
-#ifndef __GPU_RI
-        exx_libri_cplx.lri.parallel =
-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, cplxdb>>(atom_nw);
-#endif
-        exx_libri_cplx.set_parallel(comm_h.comm, atoms_pos, this->pbc.latvec_array,
-                                    this->pbc.period_array);
-    }
-    else
-    {
-#ifndef __GPU_RI
-        exx_libri.lri.parallel =
-            std::make_shared<RI::Parallel_LRI_Equally_Weighted<int, int, 3, double>>(atom_nw);
-#endif
-        exx_libri.set_parallel(comm_h.comm, atoms_pos, this->pbc.latvec_array,
-                               this->pbc.period_array);
-    }
 
     const auto &symmetry_ctx = this->symmetry_context;
     const auto wfc_layouts = atbasis_wfc.build_species_basis_layouts(symmetry_ctx.atom_to_type);
@@ -669,6 +666,72 @@ void Exx::build(const LibrpaParallelRouting routing,
         && symmetry_ctx.atom_to_type.size() == static_cast<std::size_t>(n_atoms)
         && symmetry_ctx.input_coord_frac.size() == static_cast<std::size_t>(n_atoms)
         && symmetry_reduces_rspace;
+
+#ifdef LIBRPA_USE_LIBGDLA
+    // EXX has the same contraction as CWCG, with bare V and one density
+    // matrix per spin. Keep the raw sign until the usual EXX output step.
+    std::optional<gdla::contractions::GW> exx_gdla;
+    using SpinorExchange = gdla::contractions::PeriodicGW<cplxdb>;
+    std::optional<SpinorExchange> exx_gdla_cplx;
+    if (routing == LIBRPA_ROUTING_LIBGDLA)
+    {
+        const bool periodic = gdla_periodic_grid(pbc);
+        if (use_complex_exx_r && n_atoms > 0 && (periodic || gdla_gamma_grid(pbc)) &&
+            (!use_symmetry_exx || gdla_output_sectors<SpinorExchange>))
+        {
+            exx_gdla_cplx.emplace(atom_nw, atbasis_abf.get_atom_nb_map<int>());
+            exx_gdla_cplx->use_gpu(use_gpu);
+            exx_gdla_cplx->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+            printf_comm_root(comm_h, "LibGDLA periodic spinor EXX backend=%s (%d MPI ranks)\n",
+                             gdla_contraction_device(use_gpu), comm_h.nprocs);
+        }
+        else if (!use_complex_exx_r && n_atoms > 0 &&
+                 (!use_symmetry_exx || gdla_output_sectors<gdla::contractions::GW>) &&
+                 (periodic || gdla_gamma_grid(pbc)))
+        {
+            exx_gdla.emplace();
+            const auto naux = atbasis_abf.get_atom_nb_map<int>();
+            exx_gdla->use_gpu(use_gpu);
+            gdla_gw_layout(*exx_gdla, atom_nw, naux, use_symmetry_exx,
+                           periodic || (use_gpu && comm_h.nprocs > 1));
+            const auto setup = [&] {
+                exx_gdla->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, pbc.period_array);
+            };
+            if (periodic && use_gpu)
+            {
+                const auto layout = setup_periodic_gpu_exx(*exx_gdla, setup, 0);
+                printf_comm_root(comm_h, "LibGDLA periodic EXX layout=%s\n", layout.data());
+            }
+            else
+                setup();
+            printf_comm_root(comm_h, "LibGDLA %s EXX backend=%s (%d MPI ranks)\n",
+                             periodic ? "periodic" : "Gamma", gdla_contraction_device(use_gpu),
+                             comm_h.nprocs);
+        }
+        else
+            throw LIBRPA_RUNTIME_ERROR("Requested LibGDLA EXX cannot handle this grid or symmetry layout");
+    }
+    if (!exx_gdla && !exx_gdla_cplx)
+#endif
+    {
+        bool libri_gpu;
+        if (use_complex_exx_r)
+        {
+            libri_gpu = configure_libri_contraction_device(exx_libri_cplx.lri, atom_nw, use_gpu);
+            exx_libri_cplx.set_parallel(comm_h.comm, atoms_pos, this->pbc.latvec_array,
+                                        this->pbc.period_array);
+            exx_libri_cplx.set_symmetry(false, {});
+        }
+        else
+        {
+            libri_gpu = configure_libri_contraction_device(exx_libri.lri, atom_nw, use_gpu);
+            exx_libri.set_parallel(comm_h.comm, atoms_pos, this->pbc.latvec_array,
+                                   this->pbc.period_array);
+            exx_libri.set_symmetry(false, {});
+        }
+        printf_comm_root(comm_h, "LibRI EXX backend=%s\n", libri_gpu ? "GPU" : "CPU");
+    }
+
     const auto libri_irreducible_sector =
         use_symmetry_exx
             ? convert_symmetry_irreducible_sector_to_libri(
@@ -686,8 +749,13 @@ void Exx::build(const LibrpaParallelRouting routing,
     {
         printf_comm_root(
             comm_h, "Reducing EXX real-space contractions with irreducible sectors\n");
-        exx_libri.set_symmetry(false, {});
-        exx_libri_cplx.set_symmetry(false, {});
+#ifdef LIBRPA_USE_LIBGDLA
+        if (exx_gdla_cplx)
+            exx_gdla_cplx->set_symmetry(true, libri_irreducible_sector);
+        else if (exx_gdla)
+            exx_gdla->set_symmetry(true, libri_irreducible_sector);
+        else
+#endif
         if (use_complex_exx_r)
         {
             exx_libri_cplx.lri.filter_atom =
@@ -701,11 +769,6 @@ void Exx::build(const LibrpaParallelRouting routing,
                     exx_libri.lri.period, libri_irreducible_sector);
         }
     }
-    else
-    {
-        exx_libri.set_symmetry(false, {});
-        exx_libri_cplx.set_symmetry(false, {});
-    }
 
     // Initialize Cs libRI container on each process
     // Note: we use different treatment in different routings
@@ -716,7 +779,7 @@ void Exx::build(const LibrpaParallelRouting routing,
     //         Cs is already distributed across all processes.
     //         Pass the all Cs to libRI container.
 
-    profiler.start("build_real_space_exx_1", "Prepare C libRI object");
+    profiler.start("build_real_space_exx_1", "Prepare EXX coefficients");
     ofs_myid << "Number of Cs keys: " << get_num_keys(Cs.data_libri) << endl;
     // print_keys(global::ofs_myid, Cs.data_libri);
     global::ofs_myid << "comm_h.comm " << comm_h.comm << " global::mpi_comm_global_h.comm " << global::mpi_comm_global_h.comm << std::endl;
@@ -736,17 +799,25 @@ void Exx::build(const LibrpaParallelRouting routing,
                 data_libri[I][JR] = RI::Global_Func::convert<cplxdb>(C);
             }
         }
-        exx_libri_cplx.set_Cs(data_libri, libri_threshold_C);
+#ifdef LIBRPA_USE_LIBGDLA
+        if (exx_gdla_cplx)
+            exx_gdla_cplx->set_Cs(data_libri, libri_threshold_C);
+        else
+#endif
+            exx_libri_cplx.set_Cs(data_libri, libri_threshold_C);
     }
+#ifdef LIBRPA_USE_LIBGDLA
+    else if (exx_gdla)
+        exx_gdla->set_Cs(Cs.data_libri, libri_threshold_C);
+#endif
     else
         exx_libri.set_Cs(Cs.data_libri, libri_threshold_C);
-    // exx_libri.set_Cs({}, libri_threshold_C);
     profiler.stop("build_real_space_exx_1");
     ofs_myid << "Finished setup Cs for EXX" << endl;
     std::flush(global::ofs_myid);
 
     // initialize Coulomb matrix
-    global::profiler.start("build_real_space_exx_2", "Prepare V libRI object");
+    global::profiler.start("build_real_space_exx_2", "Prepare EXX Coulomb blocks");
 
     atpair_R_mat_t exx_coul_mat_restored;
     const atpair_R_mat_t* exx_coul_mat_ptr = &coul_mat;
@@ -819,7 +890,7 @@ void Exx::build(const LibrpaParallelRouting routing,
     const bool use_replicated_symmetry_exx_coulomb =
         (coul_mat_is_replicated || use_input_exx_coulomb_restore) && comm_h.nprocs > 1;
     if (use_replicated_symmetry_exx_coulomb)
-        global::lib_printf_root("Partitioning replicated EXX Coulomb blocks before additive LibRI communication\n");
+        global::lib_printf_root("Partitioning replicated EXX Coulomb blocks before additive communication\n");
 
     std::map<int, std::map<std::pair<int,std::array<int,3>>, RI::Tensor<double>>> V_libri;
     std::map<int, std::map<std::pair<int,std::array<int,3>>, RI::Tensor<cplxdb>>> V_libri_cplx;
@@ -924,16 +995,25 @@ void Exx::build(const LibrpaParallelRouting routing,
     if (use_complex_exx_r)
     {
         global::ofs_myid << "Number of V keys: " << get_num_keys(V_libri_cplx) << endl;
-        exx_libri_cplx.set_Vs(V_libri_cplx, libri_threshold_V);
+#ifdef LIBRPA_USE_LIBGDLA
+        if (exx_gdla_cplx)
+            exx_gdla_cplx->set_Ws(V_libri_cplx, libri_threshold_V);
+        else
+#endif
+            exx_libri_cplx.set_Vs(V_libri_cplx, libri_threshold_V);
         V_libri_cplx.clear();
     }
     else
     {
         global::ofs_myid << "Number of V keys: " << get_num_keys(V_libri) << endl;
-        exx_libri.set_Vs(V_libri, libri_threshold_V);
+#ifdef LIBRPA_USE_LIBGDLA
+        if (exx_gdla)
+            exx_gdla->set_Ws(V_libri, libri_threshold_V);
+        else
+#endif
+            exx_libri.set_Vs(V_libri, libri_threshold_V);
         V_libri.clear();
     }
-    // exx_libri.set_Vs({}, libri_threshold_V);
     release_free_mem();
     global::profiler.stop("build_real_space_exx_2_2");
     global::profiler.stop("build_real_space_exx_2");
@@ -974,7 +1054,7 @@ void Exx::build(const LibrpaParallelRouting routing,
         {
             for (auto ispn_ket = 0; ispn_ket != n_spinor; ispn_ket++)
             {
-                global::profiler.start("build_real_space_exx_3", "Prepare DM libRI object");
+                global::profiler.start("build_real_space_exx_3", "Prepare EXX density matrix");
                 std::map<int, std::map<std::pair<int,std::array<int,3>>,RI::Tensor<double>>> dmat_libri;
                 std::map<int, std::map<std::pair<int,std::array<int,3>>,RI::Tensor<cplxdb>>> dmat_libri_cplx;
                 if (is_mf_eigvec_k_distributed_)
@@ -1003,21 +1083,51 @@ void Exx::build(const LibrpaParallelRouting routing,
                 if (use_complex_exx_r)
                 {
                     global::ofs_myid << "Number of Dmat keys: " << get_num_keys(dmat_libri_cplx) << "\n";
-                    exx_libri_cplx.set_Ds(dmat_libri_cplx, libri_threshold_D);
+#ifdef LIBRPA_USE_LIBGDLA
+                    if (exx_gdla_cplx)
+                        exx_gdla_cplx->set_Gs(dmat_libri_cplx, libri_threshold_D);
+                    else
+#endif
+                        exx_libri_cplx.set_Ds(dmat_libri_cplx, libri_threshold_D);
                 }
                 else
                 {
                     global::ofs_myid << "Number of Dmat keys: " << get_num_keys(dmat_libri) << "\n";
-                    exx_libri.set_Ds(dmat_libri, libri_threshold_D);
+#ifdef LIBRPA_USE_LIBGDLA
+                    if (exx_gdla)
+                        exx_gdla->set_Gs(dmat_libri, libri_threshold_D);
+                    else
+#endif
+                        exx_libri.set_Ds(dmat_libri, libri_threshold_D);
                 }
-                // exx_libri.set_Ds({}, libri_threshold_D);
                 global::profiler.stop("build_real_space_exx_libri_set_Ds");
                 global::profiler.stop("build_real_space_exx_3");
                 printf_comm_coll(comm_h, "Task %4d: DM setup for EXX\n", comm_h.myid);
 
-                global::profiler.start("build_real_space_exx_4", "Call libRI Hexx calculation");
+                const auto *real_Hs = &exx_libri.Hs;
+                auto *complex_Hs = &exx_libri_cplx.Hs;
+                global::profiler.start("build_real_space_exx_4", "Contract exchange Hamiltonian");
                 if (use_complex_exx_r)
-                    exx_libri_cplx.cal_Hs();
+                {
+#ifdef LIBRPA_USE_LIBGDLA
+                    if (exx_gdla_cplx)
+                    {
+                        // Keep the raw CWCG sign. The projection applies the exchange sign.
+                        exx_gdla_cplx->cal_Sigmas();
+                        complex_Hs = &exx_gdla_cplx->Sigmas;
+                        exx_gdla_cplx->free_Gs();
+                    }
+                    else
+#endif
+                        exx_libri_cplx.cal_Hs();
+                }
+#ifdef LIBRPA_USE_LIBGDLA
+                else if (exx_gdla)
+                {
+                    real_Hs = &gdla::contractions::raw_exchange(*exx_gdla);
+                    exx_gdla->free_Gs();
+                }
+#endif
                 else
                     exx_libri.cal_Hs();
                 global::profiler.stop("build_real_space_exx_4");
@@ -1056,13 +1166,13 @@ void Exx::build(const LibrpaParallelRouting routing,
 
                 auto copy_exx_blocks = [&](const auto &Hs)
                 {
-                    global::ofs_myid << "Number of exx_libri.Hs keys: "
+                    global::ofs_myid << "Number of EXX Hs keys: "
                                      << get_num_keys(Hs) << std::endl;
                     if (use_symmetry_exx)
                     {
                         printf_comm_root(
                             comm_h,
-                            "Restoring the symmetry-filtered LibRI EXX blocks to the full AO real-space sector\n");
+                            "Restoring the symmetry-filtered EXX blocks to the full AO real-space sector\n");
                     }
                     for (const auto &I_JR_exx : Hs)
                     {
@@ -1128,15 +1238,15 @@ void Exx::build(const LibrpaParallelRouting routing,
                         // Stash the irreducible-sector Hs; the joint
                         // four-channel restore runs after the (bra, ket) loops.
                         exx_hs_ir_channels[static_cast<std::size_t>(ispn_bra * 2 + ispn_ket)] =
-                            std::move(exx_libri_cplx.Hs);
+                            std::move(*complex_Hs);
                     }
                     else
                     {
-                        copy_exx_blocks(exx_libri_cplx.Hs);
+                        copy_exx_blocks(*complex_Hs);
                     }
                 }
                 else
-                    copy_exx_blocks(exx_libri.Hs);
+                    copy_exx_blocks(*real_Hs);
                 global::profiler.stop("build_real_space_exx_5");
             }
         }

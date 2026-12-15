@@ -293,7 +293,8 @@ void test_native_screening_pipeline(bool negative_mode, bool spin_polarized = fa
         {
             chi.clear_band_selection();
             chi.build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_SPACE_TIME, ds.cs_data, pairs,
-                      ds.basis_aux, no_shrink, ds.blacs_h, true);
+                      ds.basis_aux, no_shrink, ds.blacs_h, /*use_gpu=*/false,
+                      /*store_real_gamma=*/true);
             if (!chi.get_chi0_q().empty() || chi.get_real_gamma_chi0().size() != full.size())
                 throw std::runtime_error("Gamma producer did not use native real response storage");
             const auto q = chi.active_qpoints().front();

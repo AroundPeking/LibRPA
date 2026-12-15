@@ -16,14 +16,16 @@ void require(bool condition, const char *message)
     if (!condition) throw std::runtime_error(message);
 }
 
-void parse(const std::string &path, const std::string &settings)
+void parse(const std::string &path, const std::string &settings, bool set_cpu_default = true)
 {
     driver::driver_params = driver::DriverParams{};
     librpa_init_options(&driver::opts);
     librpa_int::global::dev_opts.use_mixed_type_ddla = false;
     {
         std::ofstream input(path);
-        input << "task = print_minimax\nuse_gpu_replace_scalapack = false\n" << settings;
+        input << "task = print_minimax\n";
+        if (set_cpu_default) input << "use_gpu_replace_scalapack = false\n";
+        input << settings;
         require(bool(input), "failed to write backend input fixture");
     }
     parse_inputfile_to_params(path);
@@ -44,6 +46,29 @@ int main(int argc, char **argv)
     {
         require(argc == 2, "backend input test requires a fixture path");
         const std::string path(argv[1]);
+        parse(path, "");
+        require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
+                "the legacy GPU switch spelling was not accepted");
+        parse(path, "use_gpu_replace_scalapack = true\nuse_gpu = false\n");
+        require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
+                "use_gpu must take precedence over the legacy alias");
+        parse(path, "use_gpu_replace_scalapack = true\nuse_gpu = Flase # corrected\n");
+        require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
+                "the corrected use_gpu value must take precedence over the legacy alias");
+        parse(path, "use_gpu = true extra text\n");
+        require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
+                "invalid use_gpu values must use a valid legacy alias");
+        parse(path, "use_gpu_replace_scalapack = flase\n");
+        require(driver::opts.use_gpu == LIBRPA_SWITCH_OFF,
+                "misspelled values must be corrected for the legacy alias");
+        LibrpaOptions defaults;
+        librpa_init_options(&defaults);
+        parse(path, "use_gpu = ture\n", false);
+        require(driver::opts.use_gpu == defaults.use_gpu,
+                "recovering an affirmative typo must respect device availability");
+        parse(path, "use_gpu =\n", false);
+        require(driver::opts.use_gpu == defaults.use_gpu,
+                "an empty use_gpu value must use the detected default");
 #ifdef LIBRPA_USE_DDLA
         const char *ddla = "ddla";
 #else

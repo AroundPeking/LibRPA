@@ -4,6 +4,7 @@
 #include <map>
 
 #include "../core/epsilon.h"
+#include "../core/sparse_symmetry_rotation.h"
 
 namespace
 {
@@ -68,10 +69,40 @@ void test_dense_symmetry_collection_preserves_generic_q_diagonal_blocks()
     assert_close(dense(0, 0), {2.1, -0.7});
 }
 
+void test_sparse_two_sided_rotation()
+{
+    ComplexMatrix left(2, 2), right(3, 3), x(2, 3);
+    left(0, 1) = {0.5, 0.25};
+    left(1, 0) = {0.0, -1.0};
+    left(1, 1) = {0.75, 0.5};
+    right(0, 2) = {1.0, 0.0};
+    right(1, 1) = {-0.5, 0.5};
+    right(2, 0) = {0.0, 0.75};
+    right(2, 1) = {0.25, -0.25};
+    for (int i = 0; i < x.size; ++i)
+        x.c[i] = {i + 0.5, 0.2 * i};
+    for (bool transpose_inputs : {false, true})
+    {
+        SparseSymmetryRotation l(left, transpose_inputs), r(right, transpose_inputs);
+        const auto expected = transpose_inputs
+            ? transpose(left, false) * x * conj(right)
+            : left * x * transpose(right, true);
+        std::complex<double> scratch[3];
+        for (int i = 0; i < x.nr; ++i)
+        {
+            l.multiply_row(i, x.c, x.nc, scratch);
+            for (int j = 0; j < x.nc; ++j)
+                if (std::abs(r.multiply_adjoint_column(scratch, j) - expected(i, j)) > 1e-12)
+                    throw std::runtime_error("Incorrect sparse two-sided symmetry rotation");
+        }
+    }
+}
+
 }  // namespace
 
 int main()
 {
+    test_sparse_two_sided_rotation();
     test_dense_symmetry_collection_hermitizes_diagonal_atom_blocks();
     test_dense_symmetry_collection_preserves_generic_q_diagonal_blocks();
     return 0;

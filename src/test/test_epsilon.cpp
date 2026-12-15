@@ -24,6 +24,7 @@
 #include "../mpi/base_mpi.h"
 #include "../utils/constants.h"
 #include "mpi_test_config.h"
+#include "fft_test_log.h"
 
 using namespace librpa_int;
 
@@ -318,6 +319,48 @@ void assert_wq_rspace_maps_close(
     }
 }
 
+// One Bloch phase gives a delta at R = -1. A wrong sign moves the peak
+// to +1 and a missing normalization changes its height by a factor of three.
+void test_wc_fourier_single_mode()
+{
+    const auto pbc = make_wq_full_pbc();
+    const auto &comm = global::mpi_comm_global_h;
+    const AtomicBasis basis(std::vector<std::size_t>{2, 19});
+    std::map<double, std::map<Vector3_Order<double>, Matz>> dense;
+    atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old pairs;
+    for (const auto &q : pbc.klist)
+    {
+        Matz row(2, 19, MAJOR::ROW), col(2, 19, MAJOR::COL);
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 19; ++j)
+                row(i, j) = col(i, j) =
+                    std::complex<double>(i + 1, j - 3) * std::polar(1., -TWO_PI * q.x);
+        pairs[0][1][q] = std::move(row);
+        dense[0.5][q] = std::move(col);
+    }
+    FFTTestLog log;
+    const auto wr = FT_Wc_freq_q(comm, dense, pbc, true);
+    assert(dense.empty());
+    const auto atom = FT_Wc_q2R(comm, basis, SymmetryContext{}, pairs, TFGrids{}, pbc,
+                                 pbc.Rlist, false, "", false);
+    log.check_fft("FFTW dense Wc q->R batches: ");
+    log.check_fft("FFTW atom-pair Wc q->R blocks: ");
+    for (const auto &r : pbc.Rlist)
+    {
+        const auto &x = wr.at(0.5).at(r);
+        const auto &y = atom.at(0).at(1).at(r);
+        assert(x.major() == MAJOR::COL && y.major() == MAJOR::ROW);
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 19; ++j)
+            {
+                const auto expected = (r.x + 1) % 3 == 0 ? std::complex<double>(i + 1, j - 3)
+                                                         : std::complex<double>{};
+                assert_complex_close(x(i, j), expected, 1.e-12);
+                assert_complex_close(y(i, j), expected, 1.e-12);
+            }
+    }
+}
+
 void test_wq_to_wr_symmetry_reduced_q_matches_full_bz()
 {
     const auto pbc_full = make_wq_full_pbc();
@@ -586,7 +629,8 @@ void assert_dense_wq_rspace_maps_close(
     }
 }
 
-void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandler &blacs_h)
+void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandler &blacs_h,
+                                                         int block_size)
 {
     const auto pbc_full = make_wq_full_pbc();
     const auto pbc_sym = make_wq_reduced_pbc();
@@ -599,7 +643,7 @@ void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandl
     const auto layouts = basis_abf.build_species_basis_layouts(ctx.atom_to_type);
     const std::map<atom_t, size_t> atom_nabf{{0, 1}, {1, 1}};
     ArrayDesc ad_Wc(blacs_h);
-    ad_Wc.init(2, 2, 2, 2, 0, 0);
+    ad_Wc.init(2, 2, block_size, block_size, 0, 0);
 
     const auto gamma_blocks = scalar_wq_to_blocks({
         {0, {{0, {1.5, 0.0}}, {1, {0.4, 0.0}}}},
@@ -622,6 +666,15 @@ void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandl
     wq_full[freq][pbc_full.klist.at(2)] =
         dense_wq_from_scalar_blocks(inversion_minus_blocks, ad_Wc);
 
+    // Reuse the rotation at another frequency, never the source values.
+    for (auto *data : {&wq_sym, &wq_full})
+        for (const auto &[q, block] : data->at(freq))
+        {
+            auto scaled = block.copy();
+            scaled *= 1.75;
+            (*data)[0.75][q] = std::move(scaled);
+        }
+
     const auto expected = librpa_int::FT_Wc_freq_q(
         librpa_int::global::mpi_comm_global_h, wq_full, pbc_full, false);
     const auto actual = librpa_int::FT_Wc_freq_q(
@@ -629,6 +682,33 @@ void test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(const BlacsCtxtHandl
         &qpoint_view, &ctx, &basis_abf, &ad_Wc);
 
     assert_dense_wq_rspace_maps_close(actual, expected);
+}
+
+void test_dense_wq_antiunitary_restore(const BlacsCtxtHandler &blacs_h)
+{
+    const auto pbc = make_wq_reduced_pbc();
+    const auto ctx = make_single_atom_antiunitary_context(pbc);
+    const auto view = build_symmetry_qpoint_view(ctx, pbc, true);
+    AtomicBasis abf(std::vector<std::size_t>{1});
+    abf.set_l_shells({{0}});
+    ArrayDesc desc(blacs_h);
+    desc.init(1, 1, 1, 1, 0, 0);
+    std::map<Vector3_Order<double>, Matz> source;
+    for (const auto &q : view.representatives)
+    {
+        auto block = Matz(desc.m_loc(), desc.n_loc(), MAJOR::COL);
+        if (desc.is_src())
+            block(0, 0) = {2.1, -0.7};
+        source[q] = std::move(block);
+    }
+    const auto full = restore_symmetry_dense_wq_map(source, pbc, view, ctx, abf, desc);
+    if (full.size() != 3)
+        throw std::runtime_error("Incomplete dense antiunitary q star");
+    if (desc.is_src())
+    {
+        assert_complex_close(full.at(pbc.klist_full.at(1))(0, 0), {2.1, -0.7}, 1e-12);
+        assert_complex_close(full.at(pbc.klist_full.at(2))(0, 0), {2.1, 0.7}, 1e-12);
+    }
 }
 
 void test_dense_wc_real_ct_matches_complex_real_part(const MAJOR major = MAJOR::COL,
@@ -1832,10 +1912,13 @@ int main(int argc, char *argv[])
         test_gamma_s_head_vector(blacs_h);
         test_head_only_trace_logdet_can_use_reduced_response(blacs_h);
         test_trace_logdet_accounts_for_complex_row_pivot(blacs_h);
+        test_wc_fourier_single_mode();
         test_wq_to_wr_symmetry_reduced_q_matches_full_bz();
         test_wq_to_wr_antiunitary_member_conjugates();
         test_wq_to_wr_symmetry_collective_handles_empty_local_rank();
-        test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h);
+        test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h, 2);
+        test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h, 1);
+        test_dense_wq_antiunitary_restore(blacs_h);
 #ifdef LIBRPA_USE_DDLA
         blacs_h.init_ddla_handle(ddla::DdlaBackend::CPU);
 #endif

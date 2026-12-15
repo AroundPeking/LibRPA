@@ -975,6 +975,33 @@ void SymmetryContext::generate_rspace_sector_stars(
     // spin-operation table must be populated before stars are built.
     ensure_operation_metadata();
     build_symmetry_rspace_sector_stars(*this, period, Rlist, rspace_sector_stars, nullptr);
+    // The finite R list can split a single Born-von Karman orbit at a
+    // boundary. Keep the original first owner and its operation for every
+    // target. Only seeds left with no targets after folding are redundant.
+    for (auto pair = rspace_sector_stars.begin(); pair != rspace_sector_stars.end();)
+    {
+        auto& stars = pair->second;
+        auto& seeds = irreducible_sector.at(pair->first);
+        for (auto star = stars.begin(); star != stars.end();)
+        {
+            if (!star->second.empty())
+            {
+                ++star;
+                continue;
+            }
+            seeds.erase(to_symmetry_R(star->first));
+            star = stars.erase(star);
+        }
+        if (stars.empty())
+        {
+            irreducible_sector.erase(pair->first);
+            pair = rspace_sector_stars.erase(pair);
+        }
+        else
+        {
+            ++pair;
+        }
+    }
 }
 
 void SymmetryContext::generate_kstars(const PeriodicBoundaryData &pbc)

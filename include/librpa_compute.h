@@ -38,8 +38,8 @@ void librpa_get_imaginary_frequency_grids(LibrpaHandler *h, const LibrpaOptions 
  * singularity-corrected q=0 metric is not interchangeable with that metric.
  * Uses the native RI Fourier orientation exp(+2*pi*i*k.R); mean-field and RI
  * inputs must share this orientation. Atom-position phase must be zero.
- * Requires official LibRI Hartree support and complete directed coefficients
- * loaded with LIBRPA_ROUTING_LIBRI, with unique MPI ownership of each Cs block.
+ * Select LIBRPA_ROUTING_LIBRI or LIBRPA_ROUTING_LIBGDLA for the contraction.
+ * Both use complete directed coefficients with unique MPI ownership of each Cs block.
  * Strict 2D is not yet supported.
  *
  * @param h Handler.

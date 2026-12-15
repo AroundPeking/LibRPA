@@ -1,6 +1,7 @@
 #include "inputfile.h"
 
 #include <librpa_enums.h>
+#include <mpi.h>
 
 #include <algorithm>
 #include <cctype>
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <stdexcept>
@@ -159,6 +161,19 @@ static void parse_qsgw_double(const InputParser &parser,
     }
 }
 
+static std::optional<bool> parse_boolean_token(std::string token, bool correct_typos = false)
+{
+    std::transform(token.begin(), token.end(), token.begin(),
+                   [](const unsigned char ch) {
+                       return static_cast<char>(std::tolower(ch));
+                   });
+    if (token == "true" || token == "t" || token == ".t." || (correct_typos && token == "ture"))
+        return true;
+    if (token == "false" || token == "f" || token == ".f." || (correct_typos && token == "flase"))
+        return false;
+    return std::nullopt;
+}
+
 static void parse_qsgw_bool(const InputParser &parser,
                             const std::string &name,
                             bool &value)
@@ -166,16 +181,57 @@ static void parse_qsgw_bool(const InputParser &parser,
     std::string token;
     if (!get_last_assigned_value(parser, name, token))
         return;
-    std::transform(token.begin(), token.end(), token.begin(),
-                   [](const unsigned char ch) {
-                       return static_cast<char>(std::tolower(ch));
-                   });
-    if (token == "true" || token == "t" || token == ".t.")
-        value = true;
-    else if (token == "false" || token == "f" || token == ".f.")
-        value = false;
-    else
+    const auto parsed = parse_boolean_token(token);
+    if (!parsed.has_value())
         throw std::runtime_error(name + " must be true or false");
+    value = *parsed;
+}
+
+static void parse_use_gpu(const InputParser &parser, LibrpaSwitch &value)
+{
+    constexpr const char *legacy_key = "use_gpu_replace_scalapack";
+    std::string token;
+    const bool has_canonical_key = get_last_assigned_value(parser, "use_gpu", token);
+    if (!has_canonical_key && !get_last_assigned_value(parser, legacy_key, token))
+        return;
+
+    if (const auto parsed = parse_boolean_token(token))
+    {
+        value = driver::get_switch(*parsed);
+        return;
+    }
+
+    if (const auto corrected = parse_boolean_token(token, true))
+    {
+        // Retain the detected CPU default when recovering an affirmative typo.
+        value = driver::get_switch(*corrected && value == LIBRPA_SWITCH_ON);
+    }
+    else if (has_canonical_key)
+    {
+        std::string legacy_token;
+        if (get_last_assigned_value(parser, legacy_key, legacy_token))
+        {
+            if (const auto legacy = parse_boolean_token(legacy_token))
+                value = driver::get_switch(*legacy);
+        }
+    }
+
+    int initialized = 0;
+    int finalized = 0;
+    int rank = 0;
+    MPI_Initialized(&initialized);
+    if (initialized)
+    {
+        MPI_Finalized(&finalized);
+        if (!finalized) MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    }
+    if (rank == 0)
+    {
+        const char *key = has_canonical_key ? "use_gpu" : legacy_key;
+        std::cerr << "Warning: Invalid value '" << token << "' for " << key
+                  << ". Using use_gpu = " << (value == LIBRPA_SWITCH_ON ? "true" : "false")
+                  << ".\n";
+    }
 }
 
 static void parse_crpa_parameters(const InputParser &parser, driver::DriverParams &params)
@@ -645,6 +701,9 @@ void parse_inputfile_to_params(const std::string &fn)
     // Only for prototyping, testing and debugging in C++
     _parse_bool(dev_opts, use_chi0_q_uhap_split);
     _parse_bool(dev_opts, use_delayed_ft_shrink);
+    _parse_bool(dev_opts, use_chi0_q_batch);
+    _parse_bool(dev_opts, use_wc_q_batch);
+    _parse_bool(dev_opts, use_gpu_q_batch);
     _parse_bool(dev_opts, use_real_dense_gw_wc);
     _parse_bool(dev_opts, use_mixed_type_ddla);
 
@@ -691,10 +750,21 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_switch(opts, use_fullcoul_eps);
     _parse_switch(opts, use_fullcoul_exx);
     _parse_switch(opts, use_fullcoul_wc);
-    _parse_switch(opts, use_symmetry_exx);
-    _parse_switch(opts, use_symmetry_gw);
-    parser.parse_bool("use_symmetry_rpa", btmp, flag);
-    opts.use_symmetry_rpa = flag == 0 ? get_switch(btmp) : opts.use_symmetry_gw;
+    // The driver-wide switch takes precedence over legacy per-stage inputs.
+    if (get_last_assigned_value(parser, "use_symmetry", stmp))
+    {
+        const auto enabled = parse_boolean_token(stmp);
+        if (!enabled.has_value())
+            throw std::runtime_error("use_symmetry must be true or false");
+        opts.use_symmetry_exx = opts.use_symmetry_gw = opts.use_symmetry_rpa = get_switch(*enabled);
+    }
+    else
+    {
+        _parse_switch(opts, use_symmetry_exx);
+        _parse_switch(opts, use_symmetry_gw);
+        parser.parse_bool("use_symmetry_rpa", btmp, flag);
+        opts.use_symmetry_rpa = flag == 0 ? get_switch(btmp) : opts.use_symmetry_gw;
+    }
     _parse_switch(opts, output_abacus_gw_gf);
 
     _parse_int(opts, n_bands_chi0);
@@ -764,7 +834,7 @@ void parse_inputfile_to_params(const std::string &fn)
         parser.parse_bool("read_sigc", btmp, flag);
         if (flag == 0) opts.read_sigc_mat_rf = get_switch(btmp);
     }
-    _parse_switch(opts, use_gpu_replace_scalapack);
+    parse_use_gpu(parser, opts.use_gpu);
     if (get_last_assigned_value(parser, "linear_algorithm", stmp))
     {
         if (stmp != "scalapack" && stmp != "ddla")

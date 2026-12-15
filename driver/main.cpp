@@ -215,9 +215,9 @@ int main(int argc, char **argv)
                     return;
                 if (driver::opts.parallel_routing == LIBRPA_ROUTING_AUTO)
                     driver::opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
-                if (driver::opts.parallel_routing != LIBRPA_ROUTING_LIBRI)
+                if (!uses_libri_layout(driver::opts.parallel_routing))
                     throw std::runtime_error(
-                        "Hartree evaluation requires parallel_routing=libri (or auto); rtau and "
+                        "Hartree evaluation requires parallel_routing=libri, libgdla, or auto; rtau and "
                         "atompair do not supply the complete directed LibRI coefficients");
             });
 

@@ -42,9 +42,10 @@ struct CrpaContext
     diele_func *full_headwing = nullptr;
     diele_func *constrained_headwing = nullptr;
     //! Resolved by the owning task; manual contexts retain legacy defaults.
-    bool use_gpu_replace_scalapack = false;
+    bool use_gpu = false;
     std::string eigensolver_method = "scalapack";
     std::string linear_algorithm = "scalapack";
+    LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI;
 };
 
 /*! Build P0 and Pd on the same original KS poles and positive minimax nodes.
@@ -52,7 +53,7 @@ struct CrpaContext
  * Coulomb spectrum as the native Wc backend. Each frame corresponds to one
  * physical spin channel. No static node, continuation, or file I/O is added.
  * SOC uses one full spinor frame whose density vertex sums both components.
- * Results are returned on all ranks. Original full-grid scalar/spinor LIBRI is supported.
+ * Results are returned on all ranks. Both full-grid scalar and spinor responses support LibRI and LibGDLA.
  * Optional magnetic q-star screening restores full kernels before orbital contraction.
  */
 CrpaResult compute_crpa_onsite(CrpaContext &context, const Chi0::BandSelection &selection,

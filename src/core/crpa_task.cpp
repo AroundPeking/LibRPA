@@ -21,8 +21,8 @@ CrpaContext make_crpa_context(CrpaTaskContext& ds, const LibrpaOptions& opts)
             ds.blacs_h,   shrink ? ds.desc_abf_shrink : ds.desc_abf,
             shrink,       opts.sqrt_coulomb_threshold,
             nullptr,      nullptr,
-            opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON,
-            opts.eigensolver_method, opts.linear_algorithm};
+            opts.use_gpu == LIBRPA_SWITCH_ON,
+            opts.eigensolver_method, opts.linear_algorithm, crpa_response_routing(opts)};
 }
 
 namespace
@@ -92,10 +92,10 @@ CrpaPreparedModel prepare_crpa_task_model(CrpaTaskContext& dataset, const Librpa
     try
     {
         if (options.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON ||
-            (options.parallel_routing != LIBRPA_ROUTING_LIBRI &&
+            (!uses_libri_layout(options.parallel_routing) &&
              options.parallel_routing != LIBRPA_ROUTING_AUTO))
             throw LIBRPA_INVALID_ARGUMENT(
-                "cRPA requires full-grid LIBRI and replicated eigenvectors");
+                "cRPA requires full-grid LibRI or LibGDLA and replicated eigenvectors");
         if (mode == CrpaTaskMode::SharedGw && options.read_sigc_mat_rf == LIBRPA_SWITCH_ON)
             throw LIBRPA_INVALID_ARGUMENT(
                 "shared GW/cRPA requires a resident response and no SigC file-read shortcut");

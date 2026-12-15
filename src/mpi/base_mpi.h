@@ -141,6 +141,12 @@ public:
 //! Return the actual routing inside LibRPA when auto is selected
 LibrpaParallelRouting decide_auto_routing(const int n_atoms, const int Rt_num);
 
+//! Both tensor backends use the same coefficient layout and upstream routing.
+inline constexpr bool uses_libri_layout(LibrpaParallelRouting routing)
+{
+    return routing == LIBRPA_ROUTING_LIBRI || routing == LIBRPA_ROUTING_LIBGDLA;
+}
+
 //! Wrapper of MPI_Comm_rank
 int get_mpi_rank(const MPI_Comm &comm);
 

@@ -11,6 +11,17 @@
 namespace librpa_int
 {
 
+// Full-grid scalar products may be reused only when each k star has
+// consistent occupations and occupied energies. IBZ inputs still require
+// their normal reconstruction, and spinors use their own symmetry rules.
+bool symmetry_allows_gf_reuse(const MeanField &mf, const SymmetryContext &ctx,
+                              const std::vector<Vector3_Order<double>> &kfrac);
+
+// GW uses the same real-space X rotations for both time signs. Restrict
+// them to operations preserving the full spectrum on the input grid.
+std::vector<bool> gw_x_symmetry_operations(const MeanField &mf, const SymmetryContext &ctx,
+                                            const std::vector<Vector3_Order<double>> &kfrac);
+
 struct SymmetryExpandedMeanField
 {
     MeanField meanfield;

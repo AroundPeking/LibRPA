@@ -43,6 +43,7 @@ bool mixed_ddla_requested = false;
 bool borrowed_cpu_requested = false;
 bool workflow_profile_requested = false;
 bool public_api_requested = false, public_api_gpu = false;
+bool gdla_requested = false;
 bool public_api_mixed = true;
 
 bool workflow_policy_requested()
@@ -54,7 +55,8 @@ LibrpaOptions workflow_options()
 {
     LibrpaOptions options;
     librpa_init_options(&options);
-    options.use_gpu_replace_scalapack = LIBRPA_SWITCH_OFF;
+    if (gdla_requested) options.parallel_routing = LIBRPA_ROUTING_LIBGDLA;
+    options.use_gpu = LIBRPA_SWITCH_OFF;
     options.use_shrink_abfs = LIBRPA_SWITCH_OFF;
     options.sqrt_coulomb_threshold = 0;
     std::strcpy(options.linear_algorithm, "ddla");
@@ -64,9 +66,10 @@ LibrpaOptions workflow_options()
 
 void select_workflow_policy(CrpaContext& context)
 {
+    if (gdla_requested) context.routing = LIBRPA_ROUTING_LIBGDLA;
     if (!workflow_policy_requested()) return;
     const auto options = workflow_options();
-    context.use_gpu_replace_scalapack = options.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON;
+    context.use_gpu = options.use_gpu == LIBRPA_SWITCH_ON;
     context.eigensolver_method = options.eigensolver_method;
     context.linear_algorithm = options.linear_algorithm;
 }
@@ -688,7 +691,8 @@ struct Fixture
             chi->set_band_selection(selection());
         else
             chi->clear_band_selection();
-        chi->build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_AUTO, ds.cs_data, pairs, ds.basis_aux,
+        chi->build(gdla_requested ? LIBRPA_ROUTING_LIBGDLA : LIBRPA_ROUTING_LIBRI,
+                   LIBRPA_METHOD_AUTO, ds.cs_data, pairs, ds.basis_aux,
                    no_shrink, ds.blacs_h);
         for (double frequency : ds.tfg.get_freq_nodes())
             for (int iq = 0; iq < 4; ++iq)
@@ -728,8 +732,12 @@ struct Fixture
     {
         auto context = [&] {
             if (!workflow_policy_requested())
-                return CrpaContext{*chi, ds.cs_data, ds.basis_aux, pairs,
-                                   no_shrink, ds.vq, ds.blacs_h, ds.desc_abf};
+            {
+                CrpaContext selected{*chi, ds.cs_data, ds.basis_aux, pairs,
+                                     no_shrink, ds.vq, ds.blacs_h, ds.desc_abf};
+                select_workflow_policy(selected);
+                return selected;
+            }
             // Exercise the same production factory as the public cRPA task,
             // borrowing the fixture's existing owners and unchanged input data.
             CrpaTaskContext task{ds.mf, ds.pbc, ds.atoms, ds.basis_wfc, ds.basis_aux,
@@ -738,16 +746,18 @@ struct Fixture
                                  ds.vq, chi, {}, {}};
             const auto options = workflow_options();
             auto selected = make_crpa_context(task, options);
-            if (selected.use_gpu_replace_scalapack || selected.linear_algorithm != "ddla" ||
+            if (gdla_requested && selected.routing != LIBRPA_ROUTING_LIBGDLA)
+                throw std::runtime_error("cRPA discarded the explicit LibGDLA route");
+            if (selected.use_gpu || selected.linear_algorithm != "ddla" ||
                 selected.eigensolver_method != "scalapack")
                 throw std::runtime_error("cRPA task factory dropped its resolved CPU DDLA policy");
             // Metadata-only check of the GPU policy, without invoking a GPU
             // solve or allocating another numerical resource in this CPU test.
             auto gpu_options = options;
-            gpu_options.use_gpu_replace_scalapack = LIBRPA_SWITCH_ON;
+            gpu_options.use_gpu = LIBRPA_SWITCH_ON;
             std::strcpy(gpu_options.eigensolver_method, "ddla");
             const auto gpu_context = make_crpa_context(task, gpu_options);
-            if (!gpu_context.use_gpu_replace_scalapack || gpu_context.linear_algorithm != "ddla" ||
+            if (!gpu_context.use_gpu || gpu_context.linear_algorithm != "ddla" ||
                 gpu_context.eigensolver_method != "ddla")
                 throw std::runtime_error("cRPA task factory dropped its requested GPU policy");
             return selected;
@@ -810,7 +820,7 @@ struct Fixture
                       << " owner=borrowed"
                       << " cpu_owner_before=" << had_cpu_owner
                       << " linear=" << context.linear_algorithm << " eigen=" << context.eigensolver_method
-                      << " gpu=" << context.use_gpu_replace_scalapack
+                      << " gpu=" << context.use_gpu
                       << " components=" << components << " bands=" << bands
                       << " projection_reached=1 mixed_marker=" << mixed_marker
                       << " workflow_measured=1 seconds=" << seconds
@@ -970,7 +980,8 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
         for (int ij = 0; ij < 9; ++ij)
             for (int mu = 0; mu < 2; ++mu)
                 coefficients[2 * ij + mu] = 0.5 * source.density[mu].c[ij].real();
-        librpa_set_lri_coeff(handler.get(), LIBRPA_ROUTING_LIBRI, 0, 0, 3, 3, 2, translation, coefficients);
+        librpa_set_lri_coeff(handler.get(), gdla_requested ? LIBRPA_ROUTING_LIBGDLA : LIBRPA_ROUTING_LIBRI,
+                              0, 0, 3, 3, 2, translation, coefficients);
     }
     const char* species[] = {"X"};
     const int response[] = {0, 1}, orbital[] = {0, 1, 2};
@@ -983,7 +994,7 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
     input.n_kpoints = 4; input.n_aos = 3; input.overlap_k_ri = overlap.data();
     LibrpaOptions raw;
     librpa_init_options(&raw);
-    raw.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    raw.parallel_routing = gdla_requested ? LIBRPA_ROUTING_LIBGDLA : LIBRPA_ROUTING_LIBRI;
     raw.tfgrids_type = LIBRPA_TFGRID_MINIMAX; raw.nfreq = 24;
     raw.minimax_emin = 0.4; raw.minimax_emax = 4;
     raw.use_fullcoul_eps = raw.use_fullcoul_wc = LIBRPA_SWITCH_ON;
@@ -991,14 +1002,14 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
     raw.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
     raw.gf_threshold = raw.libri_chi0_threshold_C = raw.libri_chi0_threshold_G = 0;
     raw.sqrt_coulomb_threshold = 0;
-    raw.use_gpu_replace_scalapack = gpu ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    raw.use_gpu = gpu ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
     std::strcpy(raw.linear_algorithm, gpu ? "scalapack" : "ddla");
     std::strcpy(raw.eigensolver_method, "scalapack");
     const auto original_raw = raw;
     LibrpaQsgwControls qsgw_controls;
     librpa_init_qsgw_controls(&qsgw_controls);
     const auto unchanged_options = [&] {
-        if (raw.use_gpu_replace_scalapack != original_raw.use_gpu_replace_scalapack ||
+        if (raw.use_gpu != original_raw.use_gpu ||
             std::strcmp(raw.linear_algorithm, original_raw.linear_algorithm) ||
             std::strcmp(raw.eigensolver_method, original_raw.eigensolver_method))
             throw std::runtime_error("Public cRPA modified caller-owned raw backend options");
@@ -1008,7 +1019,7 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
     // public boundary. Without resolution, model preparation can succeed or
     // downstream code fails for an unrelated reason, so omission is detected.
     auto unsupported = raw;
-    unsupported.use_gpu_replace_scalapack = LIBRPA_SWITCH_ON;
+    unsupported.use_gpu = LIBRPA_SWITCH_ON;
     std::strcpy(unsupported.linear_algorithm, "scalapack");
     const auto reject_gpu = [&](auto call) {
         bool rejected = false;
@@ -1018,7 +1029,7 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
         }
         catch (const std::exception& error)
         {
-            rejected = std::string(error.what()).find("use_gpu_replace_scalapack requires a CUDA/HIP build with DDLA") != std::string::npos;
+            rejected = std::string(error.what()).find("use_gpu requires a CUDA/HIP build with DDLA") != std::string::npos;
         }
         if (!rejected) throw std::runtime_error("Public cRPA boundary did not resolve unsupported raw GPU options");
     };
@@ -1035,7 +1046,7 @@ void test_public_raw_crpa_options(bool gpu, bool mixed = true)
     catch (const std::exception& error)
     {
         qsgw_rejected = std::string(error.what()).find(
-            "use_gpu_replace_scalapack requires a CUDA/HIP build with DDLA") != std::string::npos;
+            "use_gpu requires a CUDA/HIP build with DDLA") != std::string::npos;
     }
     if (!qsgw_rejected)
         throw std::runtime_error("Public QSGW task creation did not resolve unsupported raw GPU options");
@@ -1386,7 +1397,8 @@ void test_magnetic_qstar_screening()
             f.chi->set_band_selection(f.selection());
         else
             f.chi->clear_band_selection();
-        f.chi->build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_AUTO, f.ds.cs_data, f.pairs,
+        f.chi->build(gdla_requested ? LIBRPA_ROUTING_LIBGDLA : LIBRPA_ROUTING_LIBRI,
+                     LIBRPA_METHOD_AUTO, f.ds.cs_data, f.pairs,
                      f.ds.basis_aux, f.no_shrink, f.ds.blacs_h);
         for (double frequency : f.ds.tfg.get_freq_nodes())
             for (const auto& q : f.chi->active_qpoints())
@@ -1987,7 +1999,8 @@ int main(int argc, char** argv)
         for (int argument = 1; argument < argc; ++argument)
         {
             const std::string option = argv[argument];
-            if (option == "--mixed-ddla") mixed_ddla_requested = true;
+            if (option == "--gdla") gdla_requested = true;
+            else if (option == "--mixed-ddla") mixed_ddla_requested = true;
             else if (option == "--borrow-cpu-owner") borrowed_cpu_requested = true;
             else if (option == "--profile-workflow") workflow_profile_requested = true;
             else if (option == "--public-api-cpu")

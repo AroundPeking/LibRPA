@@ -421,9 +421,10 @@ Chi0QMap build_crpa_total_response(CrpaContext &context)
     CrpaChi0State response_state(chi);
     global::lib_printf_root("cRPA: building P0 on original KS poles\n");
     chi.clear_band_selection();
-    chi.build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_SPACE_TIME, context.coefficients,
+    chi.build(context.routing, LIBRPA_METHOD_SPACE_TIME, context.coefficients,
               context.local_atom_pairs,
-              context.parent_auxiliary_basis, context.auxiliary_transform, context.blacs);
+              context.parent_auxiliary_basis, context.auxiliary_transform, context.blacs,
+              context.use_gpu);
     return chi.take_chi0_q();
 }
 
@@ -435,9 +436,10 @@ Chi0QMap build_crpa_excluded_response(CrpaContext &context, const Chi0::BandSele
                          "cRPA requires an explicit band-selection table");
     global::lib_printf_root("cRPA: building Pd with selected occupied and empty branches\n");
     chi.set_band_selection(selection);
-    chi.build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_SPACE_TIME, context.coefficients,
+    chi.build(context.routing, LIBRPA_METHOD_SPACE_TIME, context.coefficients,
               context.local_atom_pairs,
-              context.parent_auxiliary_basis, context.auxiliary_transform, context.blacs);
+              context.parent_auxiliary_basis, context.auxiliary_transform, context.blacs,
+              context.use_gpu);
     return chi.take_chi0_q();
 }
 
@@ -472,7 +474,7 @@ CrpaScreenedResponse screen_crpa_response(CrpaContext &context, Chi0QMap respons
     auto wc = compute_Wc_freq_q(chi, context.coulomb, context.coulomb,
                                       context.sqrt_coulomb_threshold, optical != nullptr,
                                       optical ? 3 : 0, epsmac, optical, context.blacs, desc, false,
-                                      ".", context.use_gpu_replace_scalapack,
+                                      ".", context.use_gpu,
                                       context.eigensolver_method, context.linear_algorithm);
     if (chi.qpoint_view().restore_mode == SymmetryQPointRestoreMode::FULL_CRYSTAL)
         for (auto &[frequency, kernels] : wc.complex_q)

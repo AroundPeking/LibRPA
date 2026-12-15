@@ -491,7 +491,7 @@ void Task::set_input(TaskInput input)
     input_.auxiliary_monopole_norm_squared = normalization[1];
     if (controls_.qsgw_update_hartree)
     {
-#ifndef LIBRPA_LIBRI_HAS_HARTREE
+#if !defined(LIBRPA_LIBRI_HAS_HARTREE) && !defined(LIBRPA_USE_LIBGDLA)
         throw LIBRPA_INVALID_ARGUMENT(
             "QSGW Hartree feedback requires LibRI Hartree support");
 #else
@@ -717,10 +717,10 @@ void Task::prepare()
                 }
             });
     }
-    if (opts.parallel_routing != LIBRPA_ROUTING_LIBRI &&
+    if (!uses_libri_layout(opts.parallel_routing) &&
         opts.parallel_routing != LIBRPA_ROUTING_AUTO)
     {
-        throw LIBRPA_RUNTIME_ERROR("QSGW requires parallel_routing=libri or auto");
+        throw LIBRPA_RUNTIME_ERROR("QSGW requires parallel_routing=libri, libgdla, or auto");
     }
     prepared_ = true;
 }
@@ -943,7 +943,8 @@ void Task::run()
             enabled(opts.use_shrink_abfs) ? dataset->basis_aux_shrink : dataset->basis_aux;
         delta_hartree_ao =
             compute_hartree_ao_k(dataset->basis_wfc, aux, unique_cs, *input_.hartree_coulomb_q0,
-                                 dataset->pbc, density, dataset->comm_h, &hartree_kpoints, hartree_remap);
+                                 dataset->pbc, density, dataset->comm_h, &hartree_kpoints, hartree_remap,
+                                 opts.parallel_routing, opts.use_gpu == LIBRPA_SWITCH_ON);
         collective_root_stage(
             dataset->comm_h, "QSGW Delta Hartree projection",
             [&]
@@ -1316,9 +1317,9 @@ void Task::run()
                 dataset->p_g0w0->output_sigc_ks_mat_kf);
             ScopedReferenceEigenvectors fixed_basis_projection(dataset->mf, reference);
             dataset->p_exx->build_KS_kgrid_blacs(
-                dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
             dataset->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(
-                dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
         }
         const std::vector<double> frequencies = dataset->tfg.get_freq_nodes();
         const SigmaMatrixMap sigma =
@@ -1341,10 +1342,10 @@ void Task::run()
                     dataset->p_g0w0->output_sigc_ks_mat_kf);
                 dataset->p_exx->build_KS_band_blacs(
                     band_reference->get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
-                    dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                    dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
                 dataset->p_g0w0->build_sigc_matrix_KS_band_blacs(
                     band_reference->get_eigenvectors(), dataset->kfrac_band_list, bvk_remap,
-                    dataset->blacs_h, opts.use_gpu_replace_scalapack == LIBRPA_SWITCH_ON);
+                    dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
             }
             sigma_band =
                 collect_sigma_root(*dataset->p_g0w0, *band_reference, frequencies, dataset->comm_h);

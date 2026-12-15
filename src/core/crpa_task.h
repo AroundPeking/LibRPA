@@ -7,6 +7,12 @@
 
 namespace librpa_int
 {
+// Preserve the historical automatic choice for the shared RI layout.
+inline LibrpaParallelRouting crpa_response_routing(const LibrpaOptions& opts)
+{
+    return opts.parallel_routing == LIBRPA_ROUTING_AUTO ? LIBRPA_ROUTING_LIBRI : opts.parallel_routing;
+}
+
 //! Preserve the caller's resolved backend policy in the numerical workflow.
 CrpaContext make_crpa_context(CrpaTaskContext& dataset, const LibrpaOptions& options);
 

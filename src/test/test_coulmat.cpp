@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <complex>
@@ -227,6 +228,56 @@ void test_vq_to_full_vr_antiunitary_matches_full_bz()
     assert_full_vr_matches_full(actual, expected);
 }
 
+void test_ordered_vq_with_time_reversal()
+{
+    // A non-square block crosses a transform tile. The Gamma block is
+    // screened out. R = -2 is its own inverse on this even grid.
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1, 0, 0, 0, 1, 0, 0, 0, 1});
+    pbc.set_period(4, 1, 1);
+    std::reverse(pbc.Rlist.begin(), pbc.Rlist.end());
+    const Vector3_Order<double> q{0.25, 0, 0}, edge{0.5, 0, 0};
+    pbc.map_irk_ks = {{{0, 0, 0}, {{0, 0, 0}}}, {q, {-q, q}}, {edge, {edge}}};
+    AtomicBasis basis(std::vector<std::size_t>{5, 7});
+    atpair_k_cplx_mat_t vq;
+    auto v = std::make_shared<ComplexMatrix>(5, 7);
+    auto w = std::make_shared<ComplexMatrix>(5, 7);
+    for (int k = 0; k < 35; ++k)
+    {
+        v->c[k] = {0.2 * k, 1.0 - 0.3 * k};
+        w->c[k] = {2.0 + k, 0.0};
+    }
+    vq[0][1][q] = v;
+    vq[0][1][edge] = w;
+    auto transform = [&](bool ordered) {
+        bool replicated = true;
+        auto vr = FT_Vq(global::mpi_comm_global_h, basis, {}, vq, pbc, ordered, false, &replicated);
+        assert(!replicated);
+        return vr;
+    };
+    assert(!transform(false).count(1));
+    const auto vr = transform(true);
+    for (const auto &r : pbc.Rlist)
+    {
+        const auto phase = std::polar(1., -TWO_PI * 0.25 * r.x);
+        for (int i = 0; i < 5; ++i)
+            for (int j = 0; j < 7; ++j)
+            {
+                const double e = (*w)(i, j).real() * std::cos(TWO_PI * 0.5 * r.x);
+                const auto z = (*v)(i, j);
+                const auto &ij = *vr.at(0).at(1).at(r);
+                const auto &ji = *vr.at(1).at(0).at(r);
+                assert(std::abs(ij(i, j) - (2 * (z * phase).real() + e) / 4) < 1.e-12);
+                assert(std::abs(ji(j, i) - (2 * (std::conj(z) * phase).real() + e) / 4) < 1.e-12);
+            }
+    }
+    // An explicit reverse pair takes precedence over reconstruction.
+    vq[1][0][edge] = std::make_shared<ComplexMatrix>(7, 5);
+    const auto explicit_vr = transform(true);
+    for (const auto &r : pbc.Rlist)
+        assert(std::abs((*explicit_vr.at(1).at(0).at(r))(1, 0)) < 1.e-12);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -236,6 +287,7 @@ int main(int argc, char* argv[])
     global::init_global_mpi(MPI_COMM_WORLD);
     global::init_global_io(false, "stdout", false);
 
+    test_ordered_vq_with_time_reversal();
     test_vq_to_full_vr_inversion_matches_full_bz();
     test_vq_to_full_vr_antiunitary_matches_full_bz();
 

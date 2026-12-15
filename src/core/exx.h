@@ -87,7 +87,8 @@ class Exx
         void build(const LibrpaParallelRouting routing,
                    const AtomicBasis &atbasis_abf, const Cs_LRI &Cs,
                    const atpair_R_mat_t& coul_mat,
-                   bool coul_mat_is_replicated = false);
+                   bool coul_mat_is_replicated = false,
+                   bool use_gpu = false);
 
         void build_KS_kgrid();
         // void build_KS0_kgrid();
