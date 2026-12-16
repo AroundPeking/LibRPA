@@ -215,6 +215,7 @@ list(APPEND lib_sources
         math/mathtools.cpp
         math/matrix.cpp
         math/matrix3.cpp
+        math/mesh_fft.cpp
         math/rsh.cpp
         math/symmetry.cpp
         math/utils_matrix_mpi.cpp

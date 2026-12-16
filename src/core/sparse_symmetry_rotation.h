@@ -41,6 +41,48 @@ public:
         }
     }
 
+    // Compose target U with the representative's U^dagger once. Keep
+    // exact structural zeros only. Complex phases may mix within a shell.
+    SparseSymmetryRotation(const SparseSymmetryRotation &left, const SparseSymmetryRotation &right)
+    {
+        if (left.size() != right.size())
+            throw LIBRPA_INVALID_ARGUMENT("Symmetry rotation dimensions differ");
+        std::vector<Scalar> row(left.size());
+        std::vector<int> touched;
+        std::vector<int> seen(left.size(), -1);
+        for (int i = 0; i < left.size(); ++i)
+        {
+            for (auto p = left.offsets_[i]; p < left.offsets_[i+1]; ++p)
+            {
+                const auto &a = left.entries_[p];
+                for (auto q = right.offsets_[a.column]; q < right.offsets_[a.column+1]; ++q)
+                {
+                    const auto &b = right.entries_[q];
+                    if (seen[b.column] != i)
+                    {
+                        touched.push_back(b.column);
+                        seen[b.column] = i;
+                    }
+                    row[b.column] += a.value * b.value;
+                }
+            }
+            std::sort(touched.begin(), touched.end());
+            for (int j : touched)
+            {
+                if (row[j] != Scalar{}) entries_.push_back({j, row[j]});
+                row[j] = {};
+            }
+            touched.clear();
+            offsets_.push_back(entries_.size());
+        }
+    }
+
+    void mark_inputs(int row, std::vector<char> &mask) const
+    {
+        for (auto i = offsets_[row]; i < offsets_[row+1]; ++i)
+            mask[entries_[i].column] = 1;
+    }
+
     int size() const { return static_cast<int>(offsets_.size() - 1); }
 
     // Form one row of L X R^dagger. The two sparse products need only

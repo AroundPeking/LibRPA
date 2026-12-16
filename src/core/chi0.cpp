@@ -46,6 +46,7 @@
 #include "symmetry_context.h"
 #include "sparse_symmetry_rotation.h"
 #include "atomic_basis.h"
+#include "meanfield_fft.h"
 #include "meanfield_mpi.h"
 #include "pbc.h"
 #include "ri.h"
@@ -1476,6 +1477,7 @@ static void build_gf_Rt_libri_serial(
         && !restore_symmetry_kstars_from_full_grid
         && can_restore_symmetry_kstar_meanfield(
             symmetry_context, wfc_layouts, mf, kfrac_list, atom_nw);
+    std::map<Vector3_Order<int>, ComplexMatrix> gf_cplx_R;
     if (restore_symmetry_kstars || restore_symmetry_kstars_from_full_grid)
     {
         auto member_kfrac_targets = restore_symmetry_kstars_from_full_grid
@@ -1522,47 +1524,60 @@ static void build_gf_Rt_libri_serial(
             }
         }
         if (restore_symmetry_kstars || restore_symmetry_kstars_from_full_grid)
+            gf_cplx_R = std::move(restore_gf(Rs_this).at(tau));
+    }
+
+    // Fractional band selections and tetrahedron transforms require the per-band/tetra loop below.
+    if (gf_cplx_R.empty() && !use_tetrahedron_transform && band_selection.empty() && tau != 0 &&
+        (mf.get_n_spinor() == 1 || mf.get_n_spins() * mf.get_n_spinor() == 2))
+    {
+        const auto cells = batch_mean_field_cells(map_R_IJs, kfrac_list, naos);
+        if (!cells.empty())
         {
-            const auto gf_cplx_R = restore_gf(Rs_this).at(tau);
-
-            for (const auto &R_IJs : map_R_IJs)
-            {
-                const auto &R = R_IJs.first;
-                const auto IJs = R_IJs.second;
-                const std::array<int,3> Ra{R.x,R.y,R.z};
-                const auto &gf_cplx = gf_cplx_R.at(R);
-                omp_lock_t gf_lock;
-                omp_init_lock(&gf_lock);
-#pragma omp parallel for schedule(dynamic)
-                for (const auto &IJ : IJs)
-                {
-                    const auto &I = IJ.first;
-                    const auto &J = IJ.second;
-                    const auto nI = atbasis_wfc[I];
-                    const auto nJ = atbasis_wfc[J];
-                    auto ptr = std::make_shared<std::valarray<Tdata>>(nI * nJ);
-                    for (size_t i = 0; i != nI; i++)
-                    {
-                        size_t i_glo = atbasis_wfc.get_global_index(I, i);
-                        for (size_t j = 0; j != nJ; j++)
-                        {
-                            size_t j_glo = atbasis_wfc.get_global_index(J, j);
-                            if constexpr (std::is_same<Tdata, std::complex<double>>::value)
-                                (*ptr)[i*nJ+j] = gf_cplx(i_glo, j_glo);
-                            else
-                                (*ptr)[i*nJ+j] = gf_cplx(i_glo, j_glo).real();
-                        }
-                    }
-                    omp_set_lock(&gf_lock);
-                    gf_libri[I][{J, Ra}] = RI::Tensor<Tdata>({nI, nJ}, ptr);
-                    omp_unset_lock(&gf_lock);
-                }
-                omp_destroy_lock(&gf_lock);
-            }
-
-            global::profiler.stop("build_gf_Rt_libri_serial");
-            return;
+            auto batch = mf.get_gf_cplx_imagtimes_Rs(
+                ispin, isoc1, isoc2, kfrac_list, {tau}, cells, band_mask);
+            gf_cplx_R = std::move(batch.at(tau));
         }
+    }
+    if (!gf_cplx_R.empty())
+    {
+        for (const auto &R_IJs : map_R_IJs)
+        {
+            const auto &R = R_IJs.first;
+            const auto IJs = R_IJs.second;
+            const std::array<int,3> Ra{R.x,R.y,R.z};
+            const auto &gf_cplx = gf_cplx_R.at(R);
+            omp_lock_t gf_lock;
+            omp_init_lock(&gf_lock);
+#pragma omp parallel for schedule(dynamic)
+            for (const auto &IJ : IJs)
+            {
+                const auto &I = IJ.first;
+                const auto &J = IJ.second;
+                const auto nI = atbasis_wfc[I];
+                const auto nJ = atbasis_wfc[J];
+                auto ptr = std::make_shared<std::valarray<Tdata>>(nI * nJ);
+                for (size_t i = 0; i != nI; i++)
+                {
+                    size_t i_glo = atbasis_wfc.get_global_index(I, i);
+                    for (size_t j = 0; j != nJ; j++)
+                    {
+                        size_t j_glo = atbasis_wfc.get_global_index(J, j);
+                        if constexpr (std::is_same<Tdata, std::complex<double>>::value)
+                            (*ptr)[i*nJ+j] = gf_cplx(i_glo, j_glo);
+                        else
+                            (*ptr)[i*nJ+j] = gf_cplx(i_glo, j_glo).real();
+                    }
+                }
+                omp_set_lock(&gf_lock);
+                gf_libri[I][{J, Ra}] = RI::Tensor<Tdata>({nI, nJ}, ptr);
+                omp_unset_lock(&gf_lock);
+            }
+            omp_destroy_lock(&gf_lock);
+        }
+
+        global::profiler.stop("build_gf_Rt_libri_serial");
+        return;
     }
 
     for (const auto &R_IJs : map_R_IJs)

@@ -1,3 +1,4 @@
+#include "../math/mesh_fft.h"
 #include "meanfield.h"
 
 #include <algorithm>
@@ -1502,28 +1503,58 @@ ComplexMatrix MeanField::get_dmat_cplx_R(int ispin, int ispinor_bra, int ispinor
     return dmat_cplx;
 }
 
+// Occupations already include the k weight. Reuse the output matrices as
+// input storage only when every k block fits without aliasing another block.
+template <class Build>
+static std::map<Vector3_Order<int>, ComplexMatrix> transform_mean_field(
+    int nk, const std::vector<Vector3_Order<double>> &ks,
+    const std::vector<Vector3_Order<int>> &rs, Build build)
+{
+    std::map<Vector3_Order<int>, ComplexMatrix> result;
+    if (rs.empty()) return result;
+    for (const auto &r : rs) result.try_emplace(r);
+    if (result.size() == ks.size() && ks.size() == static_cast<std::size_t>(nk) && nk > 1)
+    {
+        if (const auto period = MeshFFT::mesh_period(ks))
+        {
+            std::vector<Vector3_Order<int>> cells;
+            std::vector<MeshFFT::QSource> src;
+            std::vector<cplxdb *> dst;
+            int ik = 0;
+            for (auto &[r, block] : result)
+            {
+                block = build(ik++);
+                cells.push_back(r);
+                src.push_back({block.c, false});
+                dst.push_back(block.c);
+            }
+            MeshFFT fft(MeshFFT::Kind::q_to_r, *period, Matrix3::IDENTITY, ks);
+            fft.q_to_r(cells, src, dst, result.begin()->second.size, nk);
+            return result;
+        }
+    }
+
+    // Stream k blocks for local R subsets and nonuniform sampling.
+    for (int ik = 0; ik < nk; ++ik)
+    {
+        const auto block = build(ik);
+        for (auto &[r, out] : result)
+        {
+            if (!ik) out.create(block.nr, block.nc);
+            out += std::polar(1., -TWO_PI * (ks[ik] * r)) * block;
+        }
+    }
+    return result;
+}
+
 std::map<Vector3_Order<int>, ComplexMatrix> MeanField::get_dmat_cplx_Rs(
     int ispin, int ispinor_bra, int ispinor_ket,
     const std::vector<Vector3_Order<double>> &kfrac_list,
     const std::vector<Vector3_Order<int>> &Rs) const
 {
-    std::map<Vector3_Order<int>, ComplexMatrix> dmat_cplx_all;
-    if (Rs.size() == 0) return dmat_cplx_all;
-    for (const auto &R: Rs)
-    {
-        dmat_cplx_all[R] = ComplexMatrix(this->n_aos, this->n_aos);
-    }
-    for (int ik = 0; ik != this->n_kpoints; ik++)
-    {
-        const auto &kmat = this->get_dmat_cplx(ispin, ispinor_bra, ispinor_ket, ik);
-        for (auto &[R, rmat]: dmat_cplx_all)
-        {
-            auto ang = - (kfrac_list[ik] * R) * TWO_PI;
-            complex<double> kphase = complex<double>(cos(ang), sin(ang));
-            rmat += kphase * kmat;
-        }
-    }
-    return dmat_cplx_all;
+    return transform_mean_field(n_kpoints, kfrac_list, Rs, [&](int ik) {
+        return get_dmat_cplx(ispin, ispinor_bra, ispinor_ket, ik);
+    });
 }
 
 ComplexMatrix MeanField::get_gf_cplx_imagtime(int ispin, int ispinor_bra, int ispinor_ket, int ikpt, double tau,
@@ -1567,10 +1598,17 @@ std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>> MeanField::get_gf_
 
     std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>> gf_tau_R;
     const bool use_tetra = tetrahedron_source_g_requested();
+    if (!use_tetra)
+    {
+        for (const auto tau : imagtimes)
+            gf_tau_R[tau] = transform_mean_field(n_kpoints, kfrac_list, Rs, [&](int ik) {
+                return get_gf_cplx_imagtime(ispin, ispinor_bra, ispinor_ket, ik, tau, band_mask);
+            });
+        return gf_tau_R;
+    }
     std::map<Vector3_Order<int>, std::vector<std::complex<double>>> tetra_weights;
-    if (use_tetra)
-        for (const auto& R : Rs)
-            tetra_weights.emplace(R, build_tetrahedron_fourier_weights(kfrac_list, R));
+    for (const auto& R : Rs)
+        tetra_weights.emplace(R, build_tetrahedron_fourier_weights(kfrac_list, R));
     for (const auto &tau : imagtimes)
     {
         gf_tau_R[tau] = {};
