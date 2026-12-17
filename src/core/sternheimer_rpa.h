@@ -36,11 +36,14 @@ struct SternheimerRpaAngularPoint
 struct SternheimerRpaHeadwingInput
 {
     std::string mode = "qavg";
-    int body_start = 1;
     bool strict_2d_radial = false;
     double gamma_area = 0.0;
     ComplexMatrix head;
     ComplexMatrix wing_mu;
+    // Optional raw ABF-space head direction (e.g. from compute_gamma_s_head_vector
+    // for option_dielect_func == 53). When empty, defaults to the leading Coulomb
+    // eigenvector (option_dielect_func == 3).
+    std::vector<double> head_direction;
     std::vector<SternheimerRpaAngularPoint> directions;
 };
 

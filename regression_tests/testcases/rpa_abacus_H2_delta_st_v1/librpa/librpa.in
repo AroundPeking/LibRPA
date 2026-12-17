@@ -12,7 +12,6 @@ nfreq = 1
 option_dielect_func = 3
 replace_w_head = false
 rpa_headwing_mode = qavg
-rpa_headwing_body_start = 1
 sqrt_coulomb_threshold = 0
 
 parallel_routing = atompair

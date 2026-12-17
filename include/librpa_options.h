@@ -526,8 +526,9 @@ typedef struct
      *   metadata. Input data must match the current frequency grid.
      * - 53: analytic head and wing correction along the Gamma s-submatrix
      *   head direction, projected onto the retained Coulomb space and normalized.
-     *   Requires auxiliary l-shell metadata and the ScaLAPACK Wc path.
-     *   Supported for three-dimensional G0W0 and G0W0 band calculations only.
+     *   Requires auxiliary l-shell metadata. Supported for three-dimensional G0W0
+     *   and G0W0 band calculations (ScaLAPACK Wc path) as well as 3D and strict-2D
+     *   RPA and Sternheimer RPA calculations.
      *
      * The standalone driver selects the velocity source with `option_velocity`:
      * `pyatb` reads an external velocity matrix, `native` differentiates the
@@ -573,16 +574,6 @@ typedef struct
     //! @par Status
     //! Experimental
     LibrpaSwitch use_2d_dielectric;
-
-    //! First regular Coulomb-eigenbasis channel used by RPA head/wing correction.
-    //! Zero uses channel 1 in the current analytic 3D/2D head/wing path.
-    //! Minus one is reserved for Sternheimer finite-part Coulomb input and keeps
-    //! every retained positive Coulomb eigenchannel as a regular body channel.
-    //! @par Default
-    //! 0
-    //! @par Status
-    //! Experimental
-    int rpa_headwing_body_start;
 
     //! Flag of reading NAO correlation self-energy matrix in real-space/frequency form.
     //! Reads indexed SigcRF .bin checkpoints. The file of rank 0 gives the number of

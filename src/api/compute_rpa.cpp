@@ -50,8 +50,6 @@ double librpa_get_rpa_correlation_energy(LibrpaHandler *h, const LibrpaOptions *
     profiler.start("api_get_rpa_correlation_energy");
     auto pds = librpa_int::api::get_dataset_instance(h);
     const auto opts = resolve_linear_algebra_options(*p_opts);
-    if (opts.replace_w_head == LIBRPA_SWITCH_ON && opts.option_dielect_func == 53)
-        throw LIBRPA_RUNTIME_ERROR("option_dielect_func=53 is not supported for RPA energy");
     initialize_ds_global_ddla(*pds, opts);
 
     const auto ks_local = pds->mf.get_iks_local();
@@ -109,7 +107,8 @@ double librpa_get_rpa_correlation_energy(LibrpaHandler *h, const LibrpaOptions *
         throw LIBRPA_RUNTIME_ERROR("rpa_headwing_mode must be qavg or head_only");
     }
     const bool need_rpa_wing =
-        opts.option_dielect_func == 3 && rpa_headwing_mode != "head_only";
+        (opts.option_dielect_func == 3 || opts.option_dielect_func == 53) &&
+        rpa_headwing_mode != "head_only";
     initialize_ds_headwing(*pds, opts, need_rpa_wing);
 
     // Initialize response function object
@@ -168,7 +167,8 @@ double librpa_get_rpa_correlation_energy(LibrpaHandler *h, const LibrpaOptions *
     CorrEnergy corr;
 
     const bool use_rpa_headwing =
-        opts.replace_w_head == LIBRPA_SWITCH_ON && opts.option_dielect_func == 3 &&
+        opts.replace_w_head == LIBRPA_SWITCH_ON &&
+        (opts.option_dielect_func == 3 || opts.option_dielect_func == 53) &&
         pds->p_headwing != nullptr;
 
     if (use_blacs)
@@ -182,7 +182,6 @@ double librpa_get_rpa_correlation_energy(LibrpaHandler *h, const LibrpaOptions *
             headwing_settings.enabled = use_rpa_headwing;
             headwing_settings.option_dielect_func = opts.option_dielect_func;
             headwing_settings.use_2d_dielectric = opts.use_2d_dielectric == LIBRPA_SWITCH_ON;
-            headwing_settings.rpa_headwing_body_start = opts.rpa_headwing_body_start;
             headwing_settings.rpa_headwing_mode = rpa_headwing_mode;
             headwing_settings.eigensolver_method = opts.eigensolver_method;
             headwing_settings.use_gpu_eigensolver = opts.use_gpu == LIBRPA_SWITCH_ON;

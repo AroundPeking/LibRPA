@@ -244,7 +244,8 @@ int main(int argc, char **argv)
         profiler.start("driver_read_common_input_data", "Driver Read Task-Common Input Data");
         const bool sternheimer_analytic_headwing =
             task == task_t::SternheimerRPA && driver::get_bool(driver::opts.replace_w_head) &&
-            (driver::opts.option_dielect_func == 3 || driver::opts.option_dielect_func == 4);
+            (driver::opts.option_dielect_func == 3 || driver::opts.option_dielect_func == 4 ||
+             driver::opts.option_dielect_func == 53);
         const bool needs_scf_eigenvalues =
             task != task_t::SternheimerRPA || sternheimer_analytic_headwing;
         const bool needs_standard_meanfield_data =

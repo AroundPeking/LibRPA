@@ -1034,7 +1034,9 @@ void Exx::build(const LibrpaParallelRouting routing,
         else
 #endif
             exx_libri.set_Vs(V_libri, libri_threshold_V);
+#ifdef LIBRPA_USE_LIBGDLA
         if (!(exx_gdla && exx_use_gpu && n_spins > 1))
+#endif
             V_libri.clear();
     }
     release_free_mem();

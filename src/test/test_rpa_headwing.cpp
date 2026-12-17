@@ -888,25 +888,55 @@ void test_rpa_trace_log_average_uses_directional_head_and_wing()
     assert_complex_close(actual, expected, 1e-12);
 }
 
-void test_rpa_headwing_regular_body_start_channel()
+void test_replace_rpa_response_head_only_projected_matches_dense(const BlacsCtxtHandler &blacs_h)
 {
-    librpa_int::RpaHeadwingSettings settings;
+    constexpr int n = 3;
+    ArrayDesc desc(blacs_h);
+    desc.init_square_blk(n, n, 0, 0);
+    auto response = librpa_int::init_local_mat<std::complex<double>>(desc, librpa_int::MAJOR::COL);
 
-    settings.use_2d_dielectric = false;
-    settings.rpa_headwing_body_start = 0;
-    assert(librpa_int::rpa_headwing_regular_body_start_channel(settings) == 1);
+    const std::vector<std::vector<std::complex<double>>> dense_pi = {
+        {{-0.40, 0.0}, {0.06, 0.02}, {-0.03, 0.01}},
+        {{0.06, -0.02}, {-0.20, 0.0}, {0.04, -0.01}},
+        {{-0.03, -0.01}, {0.04, 0.01}, {-0.10, 0.0}}};
+    for (int i = 0; i != n; ++i)
+    {
+        const int ilo = desc.indx_g2l_r(i);
+        if (ilo < 0) continue;
+        for (int j = 0; j != n; ++j)
+        {
+            const int jlo = desc.indx_g2l_c(j);
+            if (jlo >= 0) response(ilo, jlo) = dense_pi[i][j];
+        }
+    }
 
-    settings.use_2d_dielectric = true;
-    settings.rpa_headwing_body_start = 0;
-    assert(librpa_int::rpa_headwing_regular_body_start_channel(settings) == 1);
+    librpa_int::matrix_m<std::complex<double>> head(3, 3, librpa_int::MAJOR::COL);
+    head(0, 0) = {-0.06, 0.0};
+    head(1, 1) = {-0.09, 0.0};
+    head(2, 2) = {-0.12, 0.0};
+    // Non-leading normalized direction c_hat = [0.6, 0.8, 0.0]
+    const std::vector<std::complex<double>> head_dir = {{0.6, 0.0}, {0.8, 0.0}, {0.0, 0.0}};
 
-    settings.use_2d_dielectric = false;
-    settings.rpa_headwing_body_start = 1;
-    assert(librpa_int::rpa_headwing_regular_body_start_channel(settings) == 1);
+    librpa_int::replace_rpa_response_head_only_projected(response, head, head_dir, desc);
 
-    settings.use_2d_dielectric = true;
-    settings.rpa_headwing_body_start = 4;
-    assert(librpa_int::rpa_headwing_regular_body_start_channel(settings) == 4);
+    std::complex<double> old_head = 0.0;
+    for (int i = 0; i != n; ++i)
+        for (int j = 0; j != n; ++j)
+            old_head += std::conj(head_dir[i]) * dense_pi[i][j] * head_dir[j];
+    const std::complex<double> delta = std::complex<double>(-0.09, 0.0) - old_head;
+
+    for (int i = 0; i != n; ++i)
+    {
+        const int ilo = desc.indx_g2l_r(i);
+        if (ilo < 0) continue;
+        for (int j = 0; j != n; ++j)
+        {
+            const int jlo = desc.indx_g2l_c(j);
+            if (jlo < 0) continue;
+            const auto expected = dense_pi[i][j] + delta * head_dir[i] * std::conj(head_dir[j]);
+            assert_complex_close(response(ilo, jlo), expected, 1e-12);
+        }
+    }
 }
 
 void test_rpa_headwing_gamma_cell_volume_uses_reciprocal_lattice()
@@ -7084,7 +7114,7 @@ int main(int argc, char *argv[])
         test_kstar_velocity_mapping_preserves_member_order_and_periodic_gauge();
         test_replace_rpa_response_head_only_keeps_numeric_wings(blacs_h);
         test_rpa_trace_log_average_uses_directional_head_and_wing();
-        test_rpa_headwing_regular_body_start_channel();
+        test_replace_rpa_response_head_only_projected_matches_dense(blacs_h);
         test_rpa_headwing_gamma_cell_volume_uses_reciprocal_lattice();
         test_strict_2d_headwing_prefactors_use_inplane_area();
         test_strict_2d_auxiliary_normalization_is_computed_from_basis_metadata();

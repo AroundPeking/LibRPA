@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -377,24 +378,72 @@ SternheimerRpaFrequencyResult compute_sternheimer_rpa_frequency_headwing(
     {
         throw std::logic_error("ST-RPA head/wing Coulomb subspace is empty");
     }
+    const int n_act = basis.active_size;
     auto response = project_response_to_coulomb_eigenbasis(basis, hermitize(response_m));
+
+    // Construct normalized head direction c_hat in the retained Coulomb eigenbasis.
+    std::vector<std::complex<double>> head_c(static_cast<std::size_t>(n_act), {0.0, 0.0});
+    if (headwing.head_direction.empty())
+    {
+        head_c[0] = {1.0, 0.0};
+    }
+    else
+    {
+        if (static_cast<int>(headwing.head_direction.size()) != coulomb.nr)
+        {
+            throw std::logic_error(
+                "ST-RPA head_direction size must match the auxiliary-basis dimension");
+        }
+        double norm_sq = 0.0;
+        for (int i = 0; i != n_act; ++i)
+        {
+            std::complex<double> coeff = 0.0;
+            for (int mu = 0; mu != coulomb.nr; ++mu)
+            {
+                coeff += std::conj(basis.eigenvectors(mu, i)) *
+                         headwing.head_direction[static_cast<std::size_t>(mu)];
+            }
+            head_c[static_cast<std::size_t>(i)] = coeff;
+            norm_sq += std::norm(coeff);
+        }
+        if (!std::isfinite(norm_sq) || norm_sq <= 100.0 * std::numeric_limits<double>::epsilon())
+        {
+            throw std::runtime_error(
+                "ST-RPA head direction has negligible or invalid norm in the retained Coulomb space");
+        }
+        const double inv_norm = 1.0 / std::sqrt(norm_sq);
+        for (auto &coeff : head_c) coeff *= inv_norm;
+    }
 
     if (headwing.mode == "head_only")
     {
         std::complex<double> head_average = 0.0;
         for (int alpha = 0; alpha != 3; ++alpha) head_average += headwing.head(alpha, alpha);
-        response(0, 0) = head_average / 3.0;
+        head_average /= 3.0;
+        std::complex<double> old_head = 0.0;
+        for (int i = 0; i != n_act; ++i)
+        {
+            for (int j = 0; j != n_act; ++j)
+            {
+                old_head += std::conj(head_c[static_cast<std::size_t>(i)]) * response(i, j) *
+                            head_c[static_cast<std::size_t>(j)];
+            }
+        }
+        const auto delta = head_average - old_head;
+        for (int i = 0; i != n_act; ++i)
+        {
+            for (int j = 0; j != n_act; ++j)
+            {
+                response(i, j) += delta * head_c[static_cast<std::size_t>(i)] *
+                                  std::conj(head_c[static_cast<std::size_t>(j)]);
+            }
+        }
         const auto integrand = compute_rpa_trace_log_integrand(response);
         return make_frequency_result(ifreq, omega, weight, qweight, trace(response),
                                      integrand - trace(response));
     }
 
-    if (headwing.body_start < 0)
-    {
-        throw std::logic_error("ST-RPA head/wing body start must be non-negative");
-    }
-    const int body_start = headwing.body_start;
-    if (body_start >= basis.active_size)
+    if (n_act < 2)
     {
         throw std::logic_error("ST-RPA head/wing Coulomb subspace has no regular body channels");
     }
@@ -407,16 +456,39 @@ SternheimerRpaFrequencyResult compute_sternheimer_rpa_frequency_headwing(
         throw std::logic_error("ST-RPA qavg requires angular quadrature points");
     }
 
-    const int nbody = basis.active_size - body_start;
-    ComplexMatrix body(nbody, nbody);
-    for (int i = 0; i != nbody; ++i)
+    // Project out the 1D head subspace span(head_c): body = P_perp * response * P_perp.
+    std::vector<std::complex<double>> pi_c(static_cast<std::size_t>(n_act), {0.0, 0.0});
+    std::vector<std::complex<double>> pi_h_c(static_cast<std::size_t>(n_act), {0.0, 0.0});
+    for (int i = 0; i != n_act; ++i)
     {
-        for (int j = 0; j != nbody; ++j)
+        const auto ci = head_c[static_cast<std::size_t>(i)];
+        for (int j = 0; j != n_act; ++j)
         {
-            body(i, j) = response(i + body_start, j + body_start);
+            const auto val = response(i, j);
+            pi_c[static_cast<std::size_t>(i)] += val * head_c[static_cast<std::size_t>(j)];
+            pi_h_c[static_cast<std::size_t>(j)] += std::conj(val) * ci;
         }
     }
-    ComplexMatrix identity_minus_body(nbody, nbody);
+    std::complex<double> head_diag = 0.0;
+    for (int i = 0; i != n_act; ++i)
+    {
+        head_diag += std::conj(head_c[static_cast<std::size_t>(i)]) *
+                     pi_c[static_cast<std::size_t>(i)];
+    }
+
+    ComplexMatrix body(n_act, n_act);
+    for (int i = 0; i != n_act; ++i)
+    {
+        const auto ci = head_c[static_cast<std::size_t>(i)];
+        const auto vi = pi_c[static_cast<std::size_t>(i)];
+        for (int j = 0; j != n_act; ++j)
+        {
+            const auto cj_conj = std::conj(head_c[static_cast<std::size_t>(j)]);
+            const auto wj_conj = std::conj(pi_h_c[static_cast<std::size_t>(j)]);
+            body(i, j) = response(i, j) - ci * wj_conj - vi * cj_conj + head_diag * ci * cj_conj;
+        }
+    }
+    ComplexMatrix identity_minus_body(n_act, n_act);
     identity_minus_body.set_as_identity_matrix();
     identity_minus_body -= body;
     const auto body_inverse = invert_general_matrix(identity_minus_body);
@@ -424,10 +496,11 @@ SternheimerRpaFrequencyResult compute_sternheimer_rpa_frequency_headwing(
     const auto trace_body = trace(body);
     const auto logdet_body = body_integrand - trace_body;
 
-    ComplexMatrix wing(nbody, 3);
-    for (int ibody = 0; ibody != nbody; ++ibody)
+    // Transform wing_mu to the full retained Coulomb eigenbasis and project orthogonal to head_c.
+    ComplexMatrix wing(n_act, 3);
+    for (int ilambda = 0; ilambda != n_act; ++ilambda)
     {
-        const int ilambda = ibody + body_start;
+        const double sqrt_ev = std::sqrt(basis.eigenvalues[static_cast<std::size_t>(ilambda)]);
         for (int alpha = 0; alpha != 3; ++alpha)
         {
             std::complex<double> value = 0.0;
@@ -435,7 +508,19 @@ SternheimerRpaFrequencyResult compute_sternheimer_rpa_frequency_headwing(
             {
                 value += std::conj(basis.eigenvectors(mu, ilambda)) * headwing.wing_mu(mu, alpha);
             }
-            wing(ibody, alpha) = std::sqrt(basis.eigenvalues[ilambda]) * value;
+            wing(ilambda, alpha) = sqrt_ev * value;
+        }
+    }
+    for (int alpha = 0; alpha != 3; ++alpha)
+    {
+        std::complex<double> overlap = 0.0;
+        for (int i = 0; i != n_act; ++i)
+        {
+            overlap += std::conj(head_c[static_cast<std::size_t>(i)]) * wing(i, alpha);
+        }
+        for (int i = 0; i != n_act; ++i)
+        {
+            wing(i, alpha) -= head_c[static_cast<std::size_t>(i)] * overlap;
         }
     }
 
@@ -447,9 +532,9 @@ SternheimerRpaFrequencyResult compute_sternheimer_rpa_frequency_headwing(
         for (int beta = 0; beta != 3; ++beta)
         {
             std::complex<double> correction = 0.0;
-            for (int i = 0; i != nbody; ++i)
+            for (int i = 0; i != n_act; ++i)
             {
-                for (int j = 0; j != nbody; ++j)
+                for (int j = 0; j != n_act; ++j)
                 {
                     correction += std::conj(wing(i, alpha)) * body_inverse(i, j) * wing(j, beta);
                 }

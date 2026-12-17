@@ -73,7 +73,6 @@ struct RpaHeadwingSettings
     int option_dielect_func = 0;
     bool use_2d_dielectric = false;
     bool use_soc = false;
-    int rpa_headwing_body_start = 0;
     std::string rpa_headwing_mode = "qavg";
     std::string eigensolver_method = "scalapack";
     std::string linear_algorithm = "scalapack";
@@ -612,8 +611,17 @@ public:
         matrix_m<std::complex<double>> &wc_abf_block, const int ifreq,
         const matrix_m<std::complex<double>> &coul_eigen_block,
         const ArrayDesc &desc_nabf_nabf_opt);
+    matrix_m<std::complex<double>> compute_rpa_chi0v_wing_full(
+        const int ifreq, const matrix_m<std::complex<double>> &sqrtveig_blacs,
+        const ArrayDesc &desc_nabf_nabf_opt, const ArrayDesc &desc_wing_full) const;
     std::complex<double> compute_rpa_trace_log_average(
         matrix_m<std::complex<double>> &response_block, const int ifreq, ArrayDesc &desc_response,
+        const RpaHeadwingSettings &settings);
+    std::complex<double> compute_rpa_trace_log_average_projected(
+        matrix_m<std::complex<double>> &response_block,
+        const matrix_m<std::complex<double>> &wing_full,
+        const std::vector<std::complex<double>> &head_direction, const int ifreq,
+        ArrayDesc &desc_response, const ArrayDesc &desc_wing_full,
         const RpaHeadwingSettings &settings);
     bool is_metallic_static_frequency(int ifreq) const;
     bool is_metallic_static_2d_frequency(int ifreq) const;
@@ -644,7 +652,6 @@ private:
         int spin_filter);
 };
 
-int rpa_headwing_regular_body_start_channel(const RpaHeadwingSettings &settings);
 bool use_strict_2d_rpa_trace_log_average(const RpaHeadwingSettings &settings);
 
 double rpa_headwing_reciprocal_cell_volume(const PeriodicBoundaryData &pbc, bool use_2d_dielectric);
@@ -730,5 +737,8 @@ void replace_rpa_response_headwing(matrix_m<std::complex<double>> &response_bloc
 void replace_rpa_response_head_only(matrix_m<std::complex<double>> &response_block,
                                     const matrix_m<std::complex<double>> &head,
                                     const ArrayDesc &desc_response);
+void replace_rpa_response_head_only_projected(
+    matrix_m<std::complex<double>> &response_block, const matrix_m<std::complex<double>> &head,
+    const std::vector<std::complex<double>> &head_direction, const ArrayDesc &desc_response);
 
 }  // namespace librpa_int

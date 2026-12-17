@@ -1549,14 +1549,28 @@ CorrEnergy compute_RPA_correlation_blacs_2d(Chi0 &chi0, atpair_k_cplx_mat_t &cou
         // ofs_myid << str(coul_block);
         // lib_printf("coul_block\n%s", str(coul_block).c_str());
         const bool replace_gamma_headwing =
-            headwing_settings.enabled && headwing_settings.option_dielect_func == 3 &&
+            headwing_settings.enabled &&
+            (headwing_settings.option_dielect_func == 3 ||
+             headwing_settings.option_dielect_func == 53) &&
             is_gamma_point(q);
+        const bool use_opt53_headwing =
+            replace_gamma_headwing && headwing_settings.option_dielect_func == 53;
         matrix_m<std::complex<double>> sqrtveig_blacs;
         int n_nonsingular_headwing = 0;
+        std::vector<std::complex<double>> opt53_head_direction_act;
+        ArrayDesc desc_opt53_wing(blacs_h);
         if (replace_gamma_headwing)
         {
             if (df_headwing == nullptr)
                 throw LIBRPA_RUNTIME_ERROR("RPA head/wing correction requested without headwing data");
+            // Extract the Gamma s-subspace head direction from bare V before
+            // power_hemat_la_real overwrites coul_block with sqrt(V).
+            std::vector<double> gamma_s_head;
+            if (use_opt53_headwing)
+            {
+                gamma_s_head = compute_gamma_s_head_vector(
+                    chi0.atbasis_abf, coul_block, &desc_nabf_nabf_opt);
+            }
             size_t n_singular = 0;
             vec<double> coul_eigenvalues(n_abf);
             const auto compute_sqrt = [&](double* d_A = nullptr, double* d_Z = nullptr,
@@ -1584,14 +1598,58 @@ CorrEnergy compute_RPA_correlation_blacs_2d(Chi0 &chi0, atpair_k_cplx_mat_t &cou
 #endif
                 sqrtveig_blacs = compute_sqrt();
             n_nonsingular_headwing = n_abf - as_int(n_singular);
-            if (headwing_settings.rpa_headwing_mode == "qavg")
+            if (use_opt53_headwing)
+            {
+                if (n_nonsingular_headwing < 1)
+                    throw LIBRPA_RUNTIME_ERROR("RPA option-53 head/wing requires retained Coulomb modes");
+                opt53_head_direction_act.assign(as_size(n_nonsingular_headwing), {0.0, 0.0});
+                for (int jloc = 0; jloc != desc_nabf_nabf_opt.n_loc(); ++jloc)
+                {
+                    const int j = desc_nabf_nabf_opt.indx_l2g_c(jloc);
+                    if (j < 0 || j >= n_nonsingular_headwing) continue;
+                    std::complex<double> acc = 0.0;
+                    for (int iloc = 0; iloc != desc_nabf_nabf_opt.m_loc(); ++iloc)
+                    {
+                        const int i = desc_nabf_nabf_opt.indx_l2g_r(iloc);
+                        acc += std::conj(coul_eigen_block(iloc, jloc)) * gamma_s_head[as_size(i)];
+                    }
+                    opt53_head_direction_act[as_size(j)] += acc;
+                }
+                MPI_Allreduce(MPI_IN_PLACE, opt53_head_direction_act.data(),
+                              n_nonsingular_headwing, MPI_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+                double norm_sq = 0.0;
+                for (const auto &v : opt53_head_direction_act) norm_sq += std::norm(v);
+                double full_norm_sq = 0.0;
+                for (const double v : gamma_s_head) full_norm_sq += v * v;
+                if (!std::isfinite(norm_sq) ||
+                    norm_sq <= 100.0 * std::numeric_limits<double>::epsilon())
+                    throw LIBRPA_RUNTIME_ERROR(
+                        "Gamma s-head has negligible or invalid norm in the retained Coulomb space");
+                const double retained_norm = std::sqrt(norm_sq);
+                const double discarded_norm = std::sqrt(std::max(0.0, full_norm_sq - norm_sq));
+                for (auto &v : opt53_head_direction_act) v /= retained_norm;
+                librpa_int::global::lib_printf_root(
+                    "RPA Gamma s-head projection: retained norm = %.12e, discarded norm = %.12e\n",
+                    retained_norm, discarded_norm);
+            }
+            else if (headwing_settings.rpa_headwing_mode == "qavg")
+            {
                 df_headwing->wing_mu_to_lambda(sqrtveig_blacs, desc_nabf_nabf_opt,
                                                n_nonsingular_headwing);
+            }
             desc_headwing_response.init_square_blk(n_nonsingular_headwing, n_nonsingular_headwing, 0, 0);
             desc_headwing_response.set_linear_algorithm(headwing_settings.linear_algorithm);
 #ifdef LIBRPA_USE_DDLA
             desc_headwing_response.set_ddla_handle(desc_nabf_nabf_opt.ddla_handle());
 #endif
+            if (use_opt53_headwing && headwing_settings.rpa_headwing_mode == "qavg")
+            {
+                desc_opt53_wing.init(n_nonsingular_headwing, 3, desc_headwing_response.mb(), 1, 0, 0);
+                desc_opt53_wing.set_linear_algorithm(headwing_settings.linear_algorithm);
+#ifdef LIBRPA_USE_DDLA
+                desc_opt53_wing.set_ddla_handle(desc_nabf_nabf_opt.ddla_handle());
+#endif
+            }
             headwing_response_block =
                 init_local_mat<std::complex<double>>(desc_headwing_response, MAJOR::COL);
         }
@@ -1678,7 +1736,9 @@ CorrEnergy compute_RPA_correlation_blacs_2d(Chi0 &chi0, atpair_k_cplx_mat_t &cou
 
             double pi_begin = omp_get_wtime();
             const bool average_gamma_headwing =
-                replace_gamma_headwing && headwing_settings.option_dielect_func == 3 &&
+                replace_gamma_headwing &&
+                (headwing_settings.option_dielect_func == 3 ||
+                 headwing_settings.option_dielect_func == 53) &&
                 headwing_settings.rpa_headwing_mode == "qavg";
             const bool head_only_gamma =
                 replace_gamma_headwing && headwing_settings.rpa_headwing_mode == "head_only";
@@ -1706,9 +1766,18 @@ CorrEnergy compute_RPA_correlation_blacs_2d(Chi0 &chi0, atpair_k_cplx_mat_t &cou
                 headwing_proj_right_time = proj_right_end - proj_left_end;
                 if (head_only_gamma)
                 {
-                    replace_rpa_response_head_only(headwing_response_block,
-                                                   df_headwing->get_rpa_chi0v_head(ifreq),
-                                                   desc_headwing_response);
+                    if (use_opt53_headwing)
+                    {
+                        replace_rpa_response_head_only_projected(
+                            headwing_response_block, df_headwing->get_rpa_chi0v_head(ifreq),
+                            opt53_head_direction_act, desc_headwing_response);
+                    }
+                    else
+                    {
+                        replace_rpa_response_head_only(headwing_response_block,
+                                                       df_headwing->get_rpa_chi0v_head(ifreq),
+                                                       desc_headwing_response);
+                    }
                     const double trace_log_begin = omp_get_wtime();
                     rpa_for_omega_q = compute_rpa_response_trace_logdet_blacs_2d(
                         headwing_response_block, desc_headwing_response);
@@ -1739,8 +1808,19 @@ CorrEnergy compute_RPA_correlation_blacs_2d(Chi0 &chi0, atpair_k_cplx_mat_t &cou
             else if (average_gamma_headwing)
             {
                 const double trace_log_begin = omp_get_wtime();
-                rpa_for_omega_q = df_headwing->compute_rpa_trace_log_average(
-                    headwing_response_block, ifreq, desc_headwing_response, headwing_settings);
+                if (use_opt53_headwing)
+                {
+                    const auto wing_full = df_headwing->compute_rpa_chi0v_wing_full(
+                        ifreq, sqrtveig_blacs, desc_nabf_nabf_opt, desc_opt53_wing);
+                    rpa_for_omega_q = df_headwing->compute_rpa_trace_log_average_projected(
+                        headwing_response_block, wing_full, opt53_head_direction_act, ifreq,
+                        desc_headwing_response, desc_opt53_wing, headwing_settings);
+                }
+                else
+                {
+                    rpa_for_omega_q = df_headwing->compute_rpa_trace_log_average(
+                        headwing_response_block, ifreq, desc_headwing_response, headwing_settings);
+                }
                 headwing_trace_log_time = omp_get_wtime() - trace_log_begin;
             }
             else

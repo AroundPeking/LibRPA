@@ -3074,7 +3074,6 @@ SternheimerRpaHeadwingInput diele_func::get_sternheimer_rpa_headwing_input(
     const auto chi0v_head = get_rpa_chi0v_head(ifreq);
     SternheimerRpaHeadwingInput result;
     result.mode = settings.rpa_headwing_mode;
-    result.body_start = rpa_headwing_regular_body_start_channel(settings);
     result.head = ComplexMatrix(3, 3);
     for (int alpha = 0; alpha != 3; ++alpha)
     {
@@ -5685,23 +5684,6 @@ void diele_func::assign_chi0(matrix_m<std::complex<double>> &chi0_block,
     profiler.stop("assign_chi0");
 }
 
-int rpa_headwing_regular_body_start_channel(const RpaHeadwingSettings &settings)
-{
-    if (settings.rpa_headwing_body_start < -1)
-    {
-        throw std::logic_error("rpa_headwing_body_start must be at least -1");
-    }
-    if (settings.rpa_headwing_body_start == -1)
-    {
-        return 0;
-    }
-    if (settings.rpa_headwing_body_start > 0)
-    {
-        return settings.rpa_headwing_body_start;
-    }
-    return 1;
-}
-
 bool use_strict_2d_rpa_trace_log_average(const RpaHeadwingSettings &settings)
 {
     return settings.use_2d_dielectric && settings.rpa_headwing_mode == "qavg";
@@ -5954,6 +5936,55 @@ void replace_rpa_response_head_only(matrix_m<std::complex<double>> &response_blo
     if (ilo_head >= 0 && jlo_head >= 0)
     {
         response_block(ilo_head, jlo_head) = head_average;
+    }
+}
+
+void replace_rpa_response_head_only_projected(
+    matrix_m<std::complex<double>> &response_block, const matrix_m<std::complex<double>> &head,
+    const std::vector<std::complex<double>> &head_direction, const ArrayDesc &desc_response)
+{
+    if (head.nr() != 3 || head.nc() != 3)
+    {
+        throw std::logic_error("RPA head-only replacement expects a 3x3 chi0*v head");
+    }
+    const int n_act = desc_response.m();
+    if (n_act < 1 || desc_response.n() != n_act ||
+        static_cast<int>(head_direction.size()) != n_act)
+    {
+        throw std::logic_error(
+            "RPA projected head-only replacement expects matching square response and head direction");
+    }
+
+    std::complex<double> head_average = 0.0;
+    for (int alpha = 0; alpha != 3; ++alpha) head_average += head(alpha, alpha);
+    head_average /= 3.0;
+
+    std::complex<double> old_head_loc = 0.0;
+    for (int iloc = 0; iloc != desc_response.m_loc(); ++iloc)
+    {
+        const int i = desc_response.indx_l2g_r(iloc);
+        const auto ci_conj = std::conj(head_direction[static_cast<std::size_t>(i)]);
+        for (int jloc = 0; jloc != desc_response.n_loc(); ++jloc)
+        {
+            const int j = desc_response.indx_l2g_c(jloc);
+            old_head_loc += ci_conj * response_block(iloc, jloc) *
+                            head_direction[static_cast<std::size_t>(j)];
+        }
+    }
+    std::complex<double> old_head = 0.0;
+    MPI_Allreduce(&old_head_loc, &old_head, 1, MPI_DOUBLE_COMPLEX, MPI_SUM, desc_response.comm());
+
+    const auto delta = head_average - old_head;
+    for (int iloc = 0; iloc != desc_response.m_loc(); ++iloc)
+    {
+        const int i = desc_response.indx_l2g_r(iloc);
+        const auto ci = head_direction[static_cast<std::size_t>(i)];
+        for (int jloc = 0; jloc != desc_response.n_loc(); ++jloc)
+        {
+            const int j = desc_response.indx_l2g_c(jloc);
+            response_block(iloc, jloc) +=
+                delta * ci * std::conj(head_direction[static_cast<std::size_t>(j)]);
+        }
     }
 }
 
@@ -7179,21 +7210,15 @@ std::complex<double> diele_func::compute_rpa_trace_log_average(
         throw std::logic_error(oss.str());
     }
 
-    const int body_start = rpa_headwing_regular_body_start_channel(settings);
-    if (body_start == 0)
-    {
-        throw std::logic_error(
-            "rpa_headwing_body_start=-1 is supported only by the Sternheimer RPA path");
-    }
-    const int wing_row_offset = body_start - 1;
+    constexpr int body_start = 1;
+    constexpr int wing_row_offset = 0;
     // The wing is distributed; a rank may own no rows of a valid global wing.
     const int global_wing_rows = static_cast<int>(n_nonsingular) - 1;
     if (desc_response.m() <= body_start || wing_row_offset >= global_wing_rows)
     {
         std::ostringstream oss;
         oss << "RPA head/wing regular-body split is inconsistent: response_size="
-            << desc_response.m() << ", body_start=" << body_start
-            << ", wing_rows=" << global_wing_rows;
+            << desc_response.m() << ", wing_rows=" << global_wing_rows;
         throw std::logic_error(oss.str());
     }
 
@@ -7527,6 +7552,193 @@ std::complex<double> diele_func::compute_rpa_trace_log_average(
             "RPA HW avg dimension=%s ifreq=%d trace_body=(%.12e,%.12e) "
             "logdet_body=(%.12e,%.12e) "
             "weight_sum=%.12e averaged_body=(%.12e,%.12e) "
+            "averaged_head=(%.12e,%.12e) averaged_schur_log=(%.12e,%.12e) "
+            "total=(%.12e,%.12e)\n",
+            strict_2d_average ? "strict2d" : "3d", ifreq, trace_body.real(), trace_body.imag(),
+            logdet_body.real(), logdet_body.imag(), weight_sum, averaged_body.real(),
+            averaged_body.imag(), averaged_head.real(), averaged_head.imag(),
+            averaged_schur_log.real(), averaged_schur_log.imag(), result.real(), result.imag());
+    }
+
+    this->Lind.clear();
+    this->body_inv.clear();
+    return result;
+}
+
+matrix_m<std::complex<double>> diele_func::compute_rpa_chi0v_wing_full(
+    const int ifreq, const matrix_m<std::complex<double>> &sqrtveig_blacs,
+    const ArrayDesc &desc_nabf_nabf_opt, const ArrayDesc &desc_wing_full) const
+{
+    if (ifreq < 0 || static_cast<std::size_t>(ifreq) >= wing_mu.size())
+    {
+        throw std::runtime_error("RPA chi0*v auxiliary wing unavailable for full-subspace projection");
+    }
+    const int n_act = desc_wing_full.m();
+    if (n_act < 2 || desc_wing_full.n() != 3)
+    {
+        throw std::logic_error("RPA full-subspace wing descriptor must be n_act x 3 with n_act >= 2");
+    }
+    ArrayDesc desc_wing_mu(blacs_h);
+    desc_wing_mu.init(n_abf, 3, desc_nabf_nabf_opt.nb(), 1, 0, 0);
+    auto wing_mu_dist = init_local_mat<std::complex<double>>(desc_wing_mu, MAJOR::COL);
+    for (int alpha = 0; alpha != 3; ++alpha)
+    {
+        const int loc_alpha = desc_wing_mu.indx_g2l_c(alpha);
+        if (loc_alpha < 0) continue;
+        for (int mu = 0; mu != n_abf; ++mu)
+        {
+            const int loc_mu = desc_wing_mu.indx_g2l_r(mu);
+            if (loc_mu >= 0) wing_mu_dist(loc_mu, loc_alpha) = this->wing_mu.at(ifreq)(mu, alpha);
+        }
+    }
+    auto wing_full = init_local_mat<std::complex<double>>(desc_wing_full, MAJOR::COL);
+    // Negate dielectric-function wing_mu into the chi0*v convention: W_act = sqrtveig^H * (-wing_mu).
+    ScalapackConnector::pgemm_f('C', 'N', n_act, 3, n_abf, -C_ONE,
+                                const_cast<std::complex<double> *>(sqrtveig_blacs.ptr()), 1, 1,
+                                desc_nabf_nabf_opt.desc, wing_mu_dist.ptr(), 1, 1,
+                                desc_wing_mu.desc, C_ZERO, wing_full.ptr(), 1, 1,
+                                desc_wing_full.desc);
+    return wing_full;
+}
+
+std::complex<double> diele_func::compute_rpa_trace_log_average_projected(
+    matrix_m<std::complex<double>> &response_block,
+    const matrix_m<std::complex<double>> &wing_full,
+    const std::vector<std::complex<double>> &head_direction, const int ifreq,
+    ArrayDesc &desc_response, const ArrayDesc &desc_wing_full,
+    const RpaHeadwingSettings &settings)
+{
+    if (ifreq < 0 || static_cast<std::size_t>(ifreq) >= head.size())
+    {
+        throw std::runtime_error("RPA chi0*v head unavailable for projected trace-log average");
+    }
+    const int n_act = desc_response.m();
+    if (n_act < 2 || desc_response.n() != n_act ||
+        static_cast<int>(head_direction.size()) != n_act ||
+        desc_wing_full.m() != n_act || desc_wing_full.n() != 3)
+    {
+        throw std::logic_error(
+            "RPA projected trace-log average inputs have inconsistent dimensions");
+    }
+
+    // Project out the 1D head subspace span(head_direction): Pi_body = P_perp * Pi_act * P_perp.
+    std::vector<std::complex<double>> pi_c(static_cast<std::size_t>(n_act), {0.0, 0.0});
+    std::vector<std::complex<double>> pi_h_c(static_cast<std::size_t>(n_act), {0.0, 0.0});
+    for (int iloc = 0; iloc != desc_response.m_loc(); ++iloc)
+    {
+        const int i = desc_response.indx_l2g_r(iloc);
+        const auto ci = head_direction[static_cast<std::size_t>(i)];
+        for (int jloc = 0; jloc != desc_response.n_loc(); ++jloc)
+        {
+            const int j = desc_response.indx_l2g_c(jloc);
+            const auto val = response_block(iloc, jloc);
+            pi_c[static_cast<std::size_t>(i)] += val * head_direction[static_cast<std::size_t>(j)];
+            pi_h_c[static_cast<std::size_t>(j)] += std::conj(val) * ci;
+        }
+    }
+    MPI_Allreduce(MPI_IN_PLACE, pi_c.data(), n_act, MPI_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+    MPI_Allreduce(MPI_IN_PLACE, pi_h_c.data(), n_act, MPI_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+    std::complex<double> head_diag = 0.0;
+    for (int i = 0; i != n_act; ++i)
+    {
+        head_diag += std::conj(head_direction[static_cast<std::size_t>(i)]) *
+                     pi_c[static_cast<std::size_t>(i)];
+    }
+
+    auto identity_minus_body = init_local_mat<std::complex<double>>(desc_response, MAJOR::COL);
+    std::complex<double> trace_body_loc = 0.0;
+    for (int iloc = 0; iloc != desc_response.m_loc(); ++iloc)
+    {
+        const int i = desc_response.indx_l2g_r(iloc);
+        const auto ci = head_direction[static_cast<std::size_t>(i)];
+        const auto vi = pi_c[static_cast<std::size_t>(i)];
+        for (int jloc = 0; jloc != desc_response.n_loc(); ++jloc)
+        {
+            const int j = desc_response.indx_l2g_c(jloc);
+            const auto cj_conj = std::conj(head_direction[static_cast<std::size_t>(j)]);
+            const auto wj_conj = std::conj(pi_h_c[static_cast<std::size_t>(j)]);
+            const auto pi_body =
+                response_block(iloc, jloc) - ci * wj_conj - vi * cj_conj +
+                head_diag * ci * cj_conj;
+            if (i == j) trace_body_loc += pi_body;
+            identity_minus_body(iloc, jloc) = (i == j ? C_ONE : C_ZERO) - pi_body;
+        }
+    }
+    std::complex<double> trace_body = 0.0;
+    MPI_Allreduce(&trace_body_loc, &trace_body, 1, MPI_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+
+    // Project wing orthogonal to head_direction: W_perp = W_act - c_hat * (c_hat^H * W_act).
+    std::array<std::complex<double>, 3> overlap_loc{};
+    for (int alpha = 0; alpha != 3; ++alpha)
+    {
+        const int jloc = desc_wing_full.indx_g2l_c(alpha);
+        if (jloc < 0) continue;
+        for (int iloc = 0; iloc != desc_wing_full.m_loc(); ++iloc)
+        {
+            const int i = desc_wing_full.indx_l2g_r(iloc);
+            overlap_loc[static_cast<std::size_t>(alpha)] +=
+                std::conj(head_direction[static_cast<std::size_t>(i)]) * wing_full(iloc, jloc);
+        }
+    }
+    std::array<std::complex<double>, 3> overlap{};
+    MPI_Allreduce(overlap_loc.data(), overlap.data(), 3, MPI_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+
+    auto wing_perp = wing_full.copy();
+    for (int alpha = 0; alpha != 3; ++alpha)
+    {
+        const int jloc = desc_wing_full.indx_g2l_c(alpha);
+        if (jloc < 0) continue;
+        const auto coeff = overlap[static_cast<std::size_t>(alpha)];
+        for (int iloc = 0; iloc != desc_wing_full.m_loc(); ++iloc)
+        {
+            const int i = desc_wing_full.indx_l2g_r(iloc);
+            wing_perp(iloc, jloc) -= head_direction[static_cast<std::size_t>(i)] * coeff;
+        }
+    }
+
+    const auto chi0v_head = get_rpa_chi0v_head(ifreq);
+    const auto logdet_body = compute_rpa_body_schur(
+        identity_minus_body, desc_response, wing_perp, desc_wing_full, chi0v_head, this->Lind);
+
+    this->vol_gamma = rpa_headwing_gamma_cell_volume(pbc_, settings.use_2d_dielectric);
+    const bool strict_2d_average = use_strict_2d_rpa_trace_log_average(settings);
+    std::vector<double> weights;
+    if (!strict_2d_average)
+    {
+        weights.resize(qw_leb.size());
+        for (std::size_t ileb = 0; ileb != qw_leb.size(); ++ileb)
+        {
+            weights[ileb] = qw_leb[ileb] * std::pow(q_gamma[ileb], 3) / (3.0 * vol_gamma);
+        }
+    }
+
+    double weight_sum = 0.0;
+    std::complex<double> averaged_body = 0.0;
+    std::complex<double> averaged_head = 0.0;
+    std::complex<double> averaged_schur_log = 0.0;
+    std::complex<double> result;
+    if (strict_2d_average)
+    {
+        std::vector<double> qmax_physical(q_gamma.size());
+        std::transform(q_gamma.begin(), q_gamma.end(), qmax_physical.begin(),
+                       strict_2d_physical_q);
+        result = compute_strict_2d_rpa_chi0v_trace_log_average(
+            chi0v_head, Lind, trace_body, logdet_body, qx_leb, qy_leb, qw_leb, qmax_physical,
+            strict_2d_physical_gamma_cell_area(vol_gamma), &weight_sum, &averaged_body,
+            &averaged_head, &averaged_schur_log);
+    }
+    else
+    {
+        result = compute_rpa_chi0v_headwing_trace_log_average(
+            chi0v_head, Lind, trace_body, logdet_body, qx_leb, qy_leb, qz_leb, weights,
+            &weight_sum, &averaged_body, &averaged_head, &averaged_schur_log);
+    }
+
+    if (debug && comm_h.is_root())
+    {
+        global::lib_printf(
+            "RPA HW opt53 avg dimension=%s ifreq=%d trace_body=(%.12e,%.12e) "
+            "logdet_body=(%.12e,%.12e) weight_sum=%.12e averaged_body=(%.12e,%.12e) "
             "averaged_head=(%.12e,%.12e) averaged_schur_log=(%.12e,%.12e) "
             "total=(%.12e,%.12e)\n",
             strict_2d_average ? "strict2d" : "3d", ifreq, trace_body.real(), trace_body.imag(),

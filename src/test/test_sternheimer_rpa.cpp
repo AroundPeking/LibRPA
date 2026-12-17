@@ -313,28 +313,140 @@ void test_sternheimer_strict_2d_qavg_integrates_radial_dependence()
     require_close(result.integrand, expected, 1e-12);
 }
 
-void test_sternheimer_qavg_body_start_zero_keeps_all_positive_finite_part_channels()
+void test_sternheimer_option53_non_leading_head_direction_matches_basis_rotation()
 {
-    librpa_int::ComplexMatrix coulomb(3, 3);
-    coulomb(0, 0) = {-1.0, 0.0};
+    // 4x4 diagonal Coulomb with 3 active modes (9, 4, 1) and 1 filtered mode (-0.1).
+    librpa_int::ComplexMatrix coulomb(4, 4);
+    coulomb(0, 0) = {9.0, 0.0};
     coulomb(1, 1) = {4.0, 0.0};
-    coulomb(2, 2) = {9.0, 0.0};
+    coulomb(2, 2) = {1.0, 0.0};
+    coulomb(3, 3) = {-0.1, 0.0};
 
-    librpa_int::ComplexMatrix response_m(3, 3);
-    response_m(1, 1) = {-0.8, 0.0};
-    response_m(2, 2) = {-1.8, 0.0};
+    // Non-diagonal Hermitian response M = V * chi0 * V in the active 3x3 subspace.
+    // Choose pi_act directly, then set M_ij = sqrt(lambda_i * lambda_j) * pi_act(i, j).
+    const double ev[3] = {9.0, 4.0, 1.0};
+    const std::complex<double> pi_act[3][3] = {
+        {{-0.35, 0.0}, {0.05, 0.02}, {-0.03, 0.01}},
+        {{0.05, -0.02}, {-0.22, 0.0}, {0.04, -0.015}},
+        {{-0.03, -0.01}, {0.04, 0.015}, {-0.12, 0.0}}};
+    librpa_int::ComplexMatrix response_m(4, 4);
+    for (int i = 0; i != 3; ++i)
+        for (int j = 0; j != 3; ++j)
+            response_m(i, j) = std::sqrt(ev[i] * ev[j]) * pi_act[i][j];
+    // Add nonzero entries in filtered mode 3 to confirm filtering removes them.
+    response_m(3, 3) = {-0.5, 0.0};
+
+    // Tilted raw s-head direction NOT aligned with leading mode 0, with a component
+    // in the filtered mode 3: u_raw = [0.6, 0.8, 0.0, 0.5].
+    // After projecting out filtered mode 3 and normalizing: c_hat = [0.6, 0.8, 0.0].
+    // Explicit orthonormal basis of the 3D active space:
+    //   b0 = c_hat = [0.6, 0.8, 0.0]
+    //   b1 = [-0.8, 0.6, 0.0]
+    //   b2 = [0.0, 0.0, 1.0]
+    const double B[3][3] = {
+        {0.6, -0.8, 0.0},
+        {0.8, 0.6, 0.0},
+        {0.0, 0.0, 1.0}};
 
     librpa_int::SternheimerRpaHeadwingInput headwing;
     headwing.mode = "qavg";
-    headwing.body_start = 0;
+    headwing.head_direction = {0.6, 0.8, 0.0, 0.5};
     headwing.head = librpa_int::ComplexMatrix(3, 3);
-    headwing.wing_mu = librpa_int::ComplexMatrix(3, 3);
-    headwing.directions = {{{1.0, 0.0, 0.0}, 1.0}};
+    headwing.head(0, 0) = {-0.11, 0.0};
+    headwing.head(1, 1) = {-0.17, 0.0};
+    headwing.head(2, 2) = {-0.23, 0.0};
+    headwing.wing_mu = librpa_int::ComplexMatrix(4, 3);
+    headwing.wing_mu(0, 0) = {0.02, 0.005};
+    headwing.wing_mu(1, 0) = {-0.03, 0.01};
+    headwing.wing_mu(2, 0) = {0.015, -0.004};
+    headwing.wing_mu(0, 1) = {-0.01, 0.003};
+    headwing.wing_mu(1, 1) = {0.025, -0.008};
+    headwing.wing_mu(2, 1) = {-0.02, 0.006};
+    headwing.wing_mu(3, 0) = {0.9, 0.0};  // filtered mode must not affect result
+    headwing.directions = {{{1.0, 0.0, 0.0}, 0.4}, {{0.0, 1.0, 0.0}, 0.6}};
 
-    const auto result = librpa_int::compute_sternheimer_rpa_frequency_headwing(
+    // Build explicit 2x2 body (in {b1, b2}) and 2x3 wing reference.
+    librpa_int::ComplexMatrix pi_rot(3, 3);
+    for (int p = 0; p != 3; ++p)
+        for (int q = 0; q != 3; ++q)
+            for (int i = 0; i != 3; ++i)
+                for (int j = 0; j != 3; ++j)
+                    pi_rot(p, q) += B[i][p] * pi_act[i][j] * B[j][q];
+
+    librpa_int::ComplexMatrix body_2x2(2, 2);
+    for (int p = 0; p != 2; ++p)
+        for (int q = 0; q != 2; ++q)
+            body_2x2(p, q) = pi_rot(p + 1, q + 1);
+
+    const auto body_int = librpa_int::compute_rpa_trace_log_integrand(body_2x2);
+    const auto trace_body = body_2x2(0, 0) + body_2x2(1, 1);
+    const auto logdet_body = body_int - trace_body;
+
+    // Explicit 2x2 inverse of (I - body_2x2)
+    const auto a00 = std::complex<double>(1.0, 0.0) - body_2x2(0, 0);
+    const auto a01 = -body_2x2(0, 1);
+    const auto a10 = -body_2x2(1, 0);
+    const auto a11 = std::complex<double>(1.0, 0.0) - body_2x2(1, 1);
+    const auto det = a00 * a11 - a01 * a10;
+    const std::complex<double> binv[2][2] = {{a11 / det, -a01 / det}, {-a10 / det, a00 / det}};
+
+    std::complex<double> wing_2x3[2][3];
+    for (int p = 0; p != 2; ++p)
+    {
+        for (int alpha = 0; alpha != 3; ++alpha)
+        {
+            std::complex<double> val = 0.0;
+            for (int i = 0; i != 3; ++i)
+                val += B[i][p + 1] * std::sqrt(ev[i]) * headwing.wing_mu(i, alpha);
+            wing_2x3[p][alpha] = val;
+        }
+    }
+
+    librpa_int::matrix_m<std::complex<double>> ref_head(3, 3, librpa_int::MAJOR::COL);
+    librpa_int::matrix_m<std::complex<double>> ref_schur(3, 3, librpa_int::MAJOR::COL);
+    for (int alpha = 0; alpha != 3; ++alpha)
+    {
+        for (int beta = 0; beta != 3; ++beta)
+        {
+            ref_head(alpha, beta) = headwing.head(alpha, beta);
+            std::complex<double> corr = 0.0;
+            for (int p = 0; p != 2; ++p)
+                for (int q = 0; q != 2; ++q)
+                    corr += std::conj(wing_2x3[p][alpha]) * binv[p][q] * wing_2x3[q][beta];
+            ref_schur(alpha, beta) =
+                (alpha == beta ? 1.0 : 0.0) - headwing.head(alpha, beta) - corr;
+        }
+    }
+
+    // 1) Verify 3D qavg with option-53 head_direction
+    const auto res_3d = librpa_int::compute_sternheimer_rpa_frequency_headwing(
         coulomb, response_m, headwing, 1, 0.5, 0.25, 1.0, 1e-12);
-    const auto one_body_channel = std::log(std::complex<double>(1.2, 0.0)) - 0.2;
-    require_close(result.integrand, 2.0 * one_body_channel, 1e-12);
+    const auto exp_3d = librpa_int::compute_rpa_chi0v_headwing_trace_log_average(
+        ref_head, ref_schur, trace_body, logdet_body, {1.0, 0.0}, {0.0, 1.0}, {0.0, 0.0},
+        {0.4, 0.6});
+    require_close(res_3d.integrand, exp_3d, 1e-12);
+
+    // 2) Verify strict-2D qavg with option-53 head_direction
+    constexpr double qmax = 0.2;
+    headwing.strict_2d_radial = true;
+    headwing.gamma_area = librpa_int::PI * qmax * qmax;
+    headwing.directions = {{{1.0, 0.0, 0.0}, 0.4 * librpa_int::TWO_PI, qmax},
+                           {{0.0, 1.0, 0.0}, 0.6 * librpa_int::TWO_PI, qmax}};
+    const auto res_2d = librpa_int::compute_sternheimer_rpa_frequency_headwing(
+        coulomb, response_m, headwing, 1, 0.5, 0.25, 1.0, 1e-12);
+    const auto exp_2d = librpa_int::compute_strict_2d_rpa_chi0v_trace_log_average(
+        ref_head, ref_schur, trace_body, logdet_body, {1.0, 0.0}, {0.0, 1.0},
+        {0.4 * librpa_int::TWO_PI, 0.6 * librpa_int::TWO_PI}, {qmax, qmax}, headwing.gamma_area);
+    require_close(res_2d.integrand, exp_2d, 1e-12);
+
+    // 3) Verify head_only with option-53 head_direction
+    headwing.mode = "head_only";
+    headwing.strict_2d_radial = false;
+    const auto res_ho = librpa_int::compute_sternheimer_rpa_frequency_headwing(
+        coulomb, response_m, headwing, 1, 0.5, 0.25, 1.0, 1e-12);
+    auto pi_rot_ho = pi_rot;
+    pi_rot_ho(0, 0) = (headwing.head(0, 0) + headwing.head(1, 1) + headwing.head(2, 2)) / 3.0;
+    require_close(res_ho.integrand, librpa_int::compute_rpa_trace_log_integrand(pi_rot_ho), 1e-12);
 }
 }  // namespace
 
@@ -350,6 +462,6 @@ int main()
     test_sternheimer_qavg_uses_analytic_head_and_wing();
     test_sternheimer_qavg_matches_standard_rpa_headwing_average();
     test_sternheimer_strict_2d_qavg_integrates_radial_dependence();
-    test_sternheimer_qavg_body_start_zero_keeps_all_positive_finite_part_channels();
+    test_sternheimer_option53_non_leading_head_direction_matches_basis_rotation();
     return 0;
 }
