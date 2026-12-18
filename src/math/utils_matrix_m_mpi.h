@@ -267,7 +267,7 @@ void collect_block_from_IJ_storage_tensor_transform(
                 {
                     const auto &acell = acell_mat.first;
                     const auto &mat = acell_mat.second;
-                    if (acell.first != J_loc)
+                    if (acell.first != J_loc || mat.empty())
                     {
                         continue;
                     }
@@ -323,7 +323,7 @@ void collect_block_from_IJ_storage_tensor_transform_triple(
                 {
                     const auto &acell = acell_mat.first;
                     const auto &mat = acell_mat.second;
-                    if (acell.first != J_loc)
+                    if (acell.first != J_loc || mat.empty())
                     {
                         continue;
                     }

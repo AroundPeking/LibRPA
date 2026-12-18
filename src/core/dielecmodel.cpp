@@ -3235,120 +3235,147 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
             checked_static_body_audit_vertex_count(n_spin, nk, n_abf, n_states), 0.0);
     }
 
-    ArrayDesc desc_nao_nao(wing_blacs_h);
-    desc_nao_nao.init_1b1p(n_basis, n_basis, 0, 0);
-    std::map<int, std::map<libri_types<int, int>::TAC, RI::Tensor<double>>> Cs_IJ;
-    HeadwingCsIJKMap Cs_IJ_k;
-    if (use_kblacs)
+    if (!use_kblacs && !debug && !static_body_audit)
     {
-        profiler.start("headwing_transform_Cs2mnk_kblacs_para");
-        const auto targets = build_headwing_full_bz_fourier_targets(kfrac_band);
-        Cs_IJ_k = redistribute_headwing_cs_ijk(
-            Cs_data, atomic_basis_wfc_, atomic_basis_abf_, targets, kpoints_local,
-            desc_nao_nao, comm_h);
-    }
-    else
-    {
-        const auto set_IJ_nao_nao = get_necessary_IJ_from_block_2D(
-            atomic_basis_wfc_, atomic_basis_wfc_, desc_nao_nao);
-        const auto s0_s1 = get_s0_s1_for_comm_map2_first(set_IJ_nao_nao);
-        Cs_IJ = comm_map2_first(comm_h.comm, Cs_data.data_libri, s0_s1.first, s0_s1.second);
-    }
+        // Fast exact contraction path for undistributed (!use_kblacs) full-BZ wing:
+        // Matches cal_wing_symmetric by forming M_plus(k, i, j, w, alpha) once per k-point,
+        // Fourier-accumulating onto local Cs_data.data_libri (I, J, R) blocks, and contracting
+        // each real Cs(mu, i, j) block with a single BLAS dgemm.
+        const int n_spinor = meanfield_df.get_n_spinor();
+        const int n_omega = static_cast<int>(this->omega.size());
+        const int n_wa = n_omega * 3;
+        const int n_wa_total = n_wa + (fd_reference.enabled ? 1 : 0);
+        const bool use_soc_wing = n_spinor > 1;
+        const auto &eigenvalues = this->meanfield_df.get_eigenvals();
+        const auto &wfc_part_range = atomic_basis_wfc_.get_part_range();
+        const auto &abf_part_range = atomic_basis_abf_.get_part_range();
 
-    // #pragma omp parallel for schedule(dynamic) collapse(2)
-    for (int mu = 0; mu < n_abf; ++mu)
-    {
+        if (fd_reference.enabled)
+        {
+            for (int iomega = 0; iomega != n_omega; ++iomega)
+            {
+                if (!std::isfinite(this->omega[iomega]) || this->omega[iomega] < 0.0)
+                    throw std::invalid_argument(
+                        "dynamic intraband wing requires finite nonnegative frequencies");
+            }
+        }
+
+        struct LocalCsBlock
+        {
+            int I;
+            int J;
+            Vector3_Order<int> R;
+            int n_mu;
+            int n_I;
+            int n_J;
+            int off_mu;
+            int off_I;
+            int off_J;
+            const RI::Tensor<double> *tensor;
+        };
+
+        std::vector<LocalCsBlock> local_blocks;
+        for (const auto &[I, JR_Cs] : Cs_data.data_libri)
+        {
+            const int n_mu = static_cast<int>(atomic_basis_abf_.get_atom_nb(I));
+            const int n_I = static_cast<int>(atomic_basis_wfc_.get_atom_nb(I));
+            const int off_mu = static_cast<int>(abf_part_range[I]);
+            const int off_I = static_cast<int>(wfc_part_range[I]);
+            for (const auto &[JR, Cs] : JR_Cs)
+            {
+                if (Cs.empty()) continue;
+                const int J = JR.first;
+                const auto &Ra = JR.second;
+                const int n_J = static_cast<int>(atomic_basis_wfc_.get_atom_nb(J));
+                const int off_J = static_cast<int>(wfc_part_range[J]);
+                local_blocks.push_back(
+                    {I, J, Vector3_Order<int>{Ra[0], Ra[1], Ra[2]},
+                     n_mu, n_I, n_J, off_mu, off_I, off_J, &Cs});
+            }
+        }
+
+        std::vector<std::vector<std::complex<double>>> B_blocks(local_blocks.size());
+        for (std::size_t ib = 0; ib != local_blocks.size(); ++ib)
+        {
+            const auto &blk = local_blocks[ib];
+            B_blocks[ib].assign(as_size(blk.n_I) * as_size(blk.n_J) * as_size(n_wa_total),
+                                std::complex<double>{0.0, 0.0});
+        }
+
+        std::vector<std::complex<double>> X_all(as_size(n_wa_total) * as_size(n_states) * as_size(n_states));
+        std::vector<std::complex<double>> M_plus(as_size(n_wa_total) * as_size(n_basis) * as_size(n_basis));
+        const std::size_t n_ss = as_size(n_states) * as_size(n_states);
+        const std::size_t n_bb = as_size(n_basis) * as_size(n_basis);
+
         for (const int ik : kpoints_local)
         {
-            for (int isp = 0; isp != n_spin; isp++)
+            const auto &k_bz = kfrac_band[ik];
+            std::fill(M_plus.begin(), M_plus.end(), std::complex<double>{0.0, 0.0});
+
+            for (int isp = 0; isp != n_spin; ++isp)
             {
-                auto desc_C_mnk =
-                    use_kblacs
-                        ? transform_Cs2mnk_kblacs(ik, ik, mu, Cs_IJ_k, wing_blacs_h, nullptr,
-                                                  isp)
-                        : transform_Cs2mnk(ik, mu, Cs_IJ, isp);
-                auto &desc_nband_nband = desc_C_mnk.first;
-                auto &C_mnk = desc_C_mnk.second;
-                print_wing_cmnk_probe("full_bz", mu, kfrac_band[ik], desc_nband_nband, C_mnk,
-                                      debug);
-                if (static_body_audit)
-                {
-                    for (int iband = 0; iband != n_states; ++iband)
-                    {
-                        const int loc_m = desc_nband_nband.indx_g2l_r(iband);
-                        if (loc_m < 0) continue;
-                        for (int jband = 0; jband != n_states; ++jband)
-                        {
-                            const int loc_n = desc_nband_nband.indx_g2l_c(jband);
-                            if (loc_n < 0) continue;
-                            static_body_vertices.at(static_body_audit_vertex_index(
-                                isp, ik, mu, iband, jband, nk, n_abf, n_states)) =
-                                C_mnk(loc_m, loc_n);
-                        }
-                    }
-                }
-                const bool use_soc_wing = meanfield_df.get_n_spinor() > 1;
-                const auto &eigenvalues = this->meanfield_df.get_eigenvals();
+                std::fill(X_all.begin(), X_all.end(), std::complex<double>{0.0, 0.0});
                 const auto &wg = this->meanfield_df.get_weight()[isp];
                 const auto &velocity = this->velocity_[isp][ik];
                 const auto degenerate_groups =
                     fd_reference.enabled
                         ? HeadwingDegenerateGroups(eigenvalues[isp], ik, n_states)
                         : HeadwingDegenerateGroups{};
-                auto *wing_mu_for_mu = local_wing_mu.data() + as_size(mu) * this->omega.size() * 3;
-                auto *wing_mu_k_iomega0_for_mu =
-                    local_wing_mu_k_iomega0.data() + as_size(ik * n_abf + mu) * 3;
 
                 if (fd_reference.enabled)
                 {
+                    auto *X_static = X_all.data() + as_size(n_wa) * n_ss;
+                    const std::complex<double> imaginary_unit{0.0, 1.0};
                     for (int iband = 0; iband != n_states; ++iband)
                     {
-                        const int loc_m = desc_nband_nband.indx_g2l_r(iband);
-                        if (loc_m < 0) continue;
-                        const double minus_fd_derivative = -fermi_dirac_derivative(
-                            degenerate_groups.mean_energy(iband)
-                                - fd_reference.chemical_potential_ha,
-                            fd_reference.kbt_ha);
-                        // Tr_P(C_mu v_alpha), with each distributed C_mn owned once.
+                        const double minus_fd_derivative =
+                            -fermi_dirac_derivative(degenerate_groups.mean_energy(iband) -
+                                                        fd_reference.chemical_potential_ha,
+                                                    fd_reference.kbt_ha);
+                        if (!std::isfinite(minus_fd_derivative) || minus_fd_derivative < 0.0)
+                            throw std::invalid_argument(
+                                "dynamic intraband wing requires a finite nonnegative -df/de");
+                        if (minus_fd_derivative == 0.0) continue;
                         for (int jband = 0; jband != n_states; ++jband)
                         {
-                            const int loc_n = desc_nband_nband.indx_g2l_c(jband);
-                            if (loc_n < 0 || !degenerate_groups.same(iband, jband))
-                                continue;
+                            if (!degenerate_groups.same(iband, jband)) continue;
                             if (iband == jband)
-                                local_static_intraband_wing_mu[as_size(mu)] -=
-                                    full_bz_kpoint_weight * minus_fd_derivative *
-                                    C_mnk(loc_m, loc_n);
+                                X_static[as_size(iband) * n_states + jband] -=
+                                    full_bz_kpoint_weight * minus_fd_derivative;
                             const std::array<std::complex<double>, 3> block_velocity{
                                 velocity[0](jband, iband), velocity[1](jband, iband),
                                 velocity[2](jband, iband)};
-                            accumulate_dynamic_intraband_wing_for_state(
-                                omega, block_velocity, C_mnk(loc_m, loc_n), minus_fd_derivative,
-                                full_bz_kpoint_weight, wing_mu_for_mu);
+                            for (int iomega = 0; iomega != n_omega; ++iomega)
+                            {
+                                const double omega_ev = this->omega[iomega];
+                                if (omega_ev == 0.0) continue;
+                                const std::complex<double> coeff =
+                                    imaginary_unit * full_bz_kpoint_weight *
+                                    minus_fd_derivative / omega_ev;
+                                for (int alpha = 0; alpha != 3; ++alpha)
+                                {
+                                    const int wa = iomega * 3 + alpha;
+                                    auto *X_wa = X_all.data() + as_size(wa) * n_ss;
+                                    X_wa[as_size(iband) * n_states + jband] +=
+                                        coeff * block_velocity[alpha];
+                                }
+                            }
                         }
                     }
                 }
 
-                for (int iocc = 0; iocc != n_states; iocc++)
+                for (int iocc = 0; iocc != n_states; ++iocc)
                 {
-                    const int loc_m = desc_nband_nband.indx_g2l_r(iocc);
-                    if (loc_m < 0) continue;
-
-                    for (int iunocc = iocc + 1; iunocc != n_states; iunocc++)
+                    for (int iunocc = iocc + 1; iunocc != n_states; ++iunocc)
                     {
                         const double retained = retained_band_pair_weight(isp, ik, iocc, iunocc);
                         if (retained == 0.0) continue;
-                        const int loc_n = desc_nband_nband.indx_g2l_c(iunocc);
-                        if (loc_n < 0) continue;
-
-                        const double egap =
-                            eigenvalues[isp](ik, iunocc) - eigenvalues[isp](ik, iocc);
-                        if (fd_reference.enabled && degenerate_groups.same(iocc, iunocc)) continue;
+                        if (fd_reference.enabled && degenerate_groups.same(iocc, iunocc))
+                            continue;
                         double factor1 = 0.0;
                         double factor2 = 0.0;
                         if (fd_reference.enabled)
                         {
-                            // Combine time-reversal partners before any degenerate division.
                             factor1 = headwing_transition_weight(
                                 wg(ik, iocc), wg(ik, iunocc), n_spin, use_soc_wing);
                         }
@@ -3368,34 +3395,289 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                         factor1 *= retained;
                         factor2 *= retained;
 
-                        const auto c_mn = C_mnk(loc_m, loc_n);
-                        const std::array<std::complex<double>, 3> velocity_unocc_occ{
+                        const double egap =
+                            eigenvalues[isp](ik, iunocc) - eigenvalues[isp](ik, iocc);
+                        const double egap2 = egap * egap;
+                        const std::array<std::complex<double>, 3> v_uo{
                             velocity[0](iunocc, iocc), velocity[1](iunocc, iocc),
                             velocity[2](iunocc, iocc)};
-                        accumulate_wing_mu_for_pair(this->omega, velocity_unocc_occ, c_mn, egap,
-                                                    2.0 * factor1, 2.0 * factor2, wing_mu_for_mu,
-                                                    wing_mu_k_iomega0_for_mu);
+                        for (int iomega = 0; iomega != n_omega; ++iomega)
+                        {
+                            const double omega_ev = this->omega[iomega];
+                            const double inv_denom = 1.0 / (omega_ev * omega_ev + egap2);
+                            for (int alpha = 0; alpha != 3; ++alpha)
+                            {
+                                const int wa = iomega * 3 + alpha;
+                                auto *X_wa = X_all.data() + as_size(wa) * n_ss;
+                                if (factor2 > 1.e-8)
+                                    X_wa[as_size(iocc) * n_states + iunocc] +=
+                                        (2.0 * factor2 * inv_denom) * v_uo[alpha];
+                                if (factor1 > 1.e-8)
+                                    X_wa[as_size(iunocc) * n_states + iocc] +=
+                                        (2.0 * factor1 * inv_denom) * std::conj(v_uo[alpha]);
+                            }
+                        }
+                    }
+                }
+
+                for (int is1 = 0; is1 != n_spinor; ++is1)
+                {
+                    const ComplexMatrix *wfc = meanfield_df.find_wfc(isp, is1, ik);
+                    const int bad_wfc_local =
+                        (wfc == nullptr || wfc->nr != n_states || wfc->nc != n_basis) ? 1 : 0;
+                    int bad_wfc = 0;
+                    MPI_Allreduce(&bad_wfc_local, &bad_wfc, 1, MPI_INT, MPI_MAX, comm_h.comm);
+                    if (bad_wfc)
+                        throw LIBRPA_RUNTIME_ERROR(
+                            "full-BZ fast head/wing rotation requires every rank to own every "
+                            "wave function");
+                    const std::complex<double> *W_ptr = wfc->c;
+#pragma omp parallel for schedule(static)
+                    for (int wa = 0; wa < n_wa_total; ++wa)
+                    {
+                        std::vector<std::complex<double>> T(
+                            as_size(n_states) * as_size(n_basis), {0.0, 0.0});
+                        const auto *X_wa = X_all.data() + as_size(wa) * n_ss;
+                        auto *M_wa = M_plus.data() + as_size(wa) * n_bb;
+                        LapackConnector::gemm('N', 'N', n_states, n_basis, n_states,
+                                              std::complex<double>{1.0, 0.0},
+                                              X_wa, n_states, W_ptr, n_basis,
+                                              std::complex<double>{0.0, 0.0},
+                                              T.data(), n_basis);
+                        LapackConnector::gemm('C', 'N', n_basis, n_basis, n_states,
+                                              std::complex<double>{1.0, 0.0},
+                                              W_ptr, n_basis, T.data(), n_basis,
+                                              std::complex<double>{1.0, 0.0},
+                                              M_wa, n_basis);
                     }
                 }
             }
-            // profiler.stop("compute_wing");
-        }
-    }
 
-    if (comm_h.is_root())
-    {
-        for (int ik = 0; ik != nk; ++ik)
+            const auto n_blk = static_cast<std::ptrdiff_t>(local_blocks.size());
+#pragma omp parallel for schedule(static)
+            for (std::ptrdiff_t ib = 0; ib < n_blk; ++ib)
+            {
+                const auto &blk = local_blocks[static_cast<std::size_t>(ib)];
+                auto &B = B_blocks[static_cast<std::size_t>(ib)];
+                const double ang = (k_bz * blk.R) * TWO_PI;
+                const std::complex<double> phase_p{std::cos(ang), std::sin(ang)};
+                const std::complex<double> phase_m{phase_p.real(), -phase_p.imag()};
+                for (int wa = 0; wa != n_wa_total; ++wa)
+                {
+                    const auto *M_wa = M_plus.data() + as_size(wa) * n_bb;
+                    for (int i_ab = 0; i_ab != blk.n_I; ++i_ab)
+                    {
+                        const int i_gl = blk.off_I + i_ab;
+                        for (int j_ab = 0; j_ab != blk.n_J; ++j_ab)
+                        {
+                            const int j_gl = blk.off_J + j_ab;
+                            const auto mp = M_wa[as_size(i_gl) * n_basis + j_gl];
+                            const auto mm = M_wa[as_size(j_gl) * n_basis + i_gl];
+                            B[(as_size(i_ab) * blk.n_J + j_ab) * n_wa_total + wa] +=
+                                phase_p * mp + phase_m * mm;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (std::size_t ib = 0; ib != local_blocks.size(); ++ib)
         {
-            const auto begin = local_wing_mu_k_iomega0.begin() + as_size(ik * n_abf) * 3;
-            const auto end = begin + as_size(n_abf) * 3;
-            print_wing_mu_k_contribution_gram("full_bz", ik, kfrac_band[ik],
-                                              {begin, end}, n_abf);
+            const auto &blk = local_blocks[ib];
+            const int n_ij = blk.n_I * blk.n_J;
+            if (blk.n_mu == 0 || n_ij == 0 || n_wa_total == 0) continue;
+            const double *C_ptr = blk.tensor->ptr();
+            const double *B_ptr = reinterpret_cast<const double *>(B_blocks[ib].data());
+            if (!fd_reference.enabled)
+            {
+                double *W_ptr = reinterpret_cast<double *>(
+                    local_wing_mu.data() + as_size(blk.off_mu) * as_size(n_wa));
+                LapackConnector::gemm('N', 'N', blk.n_mu, 2 * n_wa, n_ij, 1.0,
+                                      C_ptr, n_ij, B_ptr, 2 * n_wa, 1.0, W_ptr, 2 * n_wa);
+            }
+            else
+            {
+                std::vector<std::complex<double>> W_blk(
+                    as_size(blk.n_mu) * as_size(n_wa_total), std::complex<double>{0.0, 0.0});
+                double *W_blk_ptr = reinterpret_cast<double *>(W_blk.data());
+                LapackConnector::gemm('N', 'N', blk.n_mu, 2 * n_wa_total, n_ij, 1.0,
+                                      C_ptr, n_ij, B_ptr, 2 * n_wa_total, 0.0,
+                                      W_blk_ptr, 2 * n_wa_total);
+                for (int m = 0; m != blk.n_mu; ++m)
+                {
+                    const int mu = blk.off_mu + m;
+                    const auto *src = W_blk.data() + as_size(m) * as_size(n_wa_total);
+                    auto *dst = local_wing_mu.data() + as_size(mu) * as_size(n_wa);
+                    for (int wa = 0; wa != n_wa; ++wa) dst[wa] += src[wa];
+                    local_static_intraband_wing_mu[as_size(mu)] += src[n_wa];
+                }
+            }
         }
     }
+    else
+    {
+        ArrayDesc desc_nao_nao(wing_blacs_h);
+        desc_nao_nao.init_1b1p(n_basis, n_basis, 0, 0);
+        std::map<int, std::map<libri_types<int, int>::TAC, RI::Tensor<double>>> Cs_IJ;
+        HeadwingCsIJKMap Cs_IJ_k;
+        if (use_kblacs)
+        {
+            profiler.start("headwing_transform_Cs2mnk_kblacs_para");
+            const auto targets = build_headwing_full_bz_fourier_targets(kfrac_band);
+            Cs_IJ_k = redistribute_headwing_cs_ijk(
+                Cs_data, atomic_basis_wfc_, atomic_basis_abf_, targets, kpoints_local,
+                desc_nao_nao, comm_h);
+        }
+        else
+        {
+            const auto set_IJ_nao_nao = get_necessary_IJ_from_block_2D(
+                atomic_basis_wfc_, atomic_basis_wfc_, desc_nao_nao);
+            const auto s0_s1 = get_s0_s1_for_comm_map2_first(set_IJ_nao_nao);
+            Cs_IJ = comm_map2_first(comm_h.comm, Cs_data.data_libri, s0_s1.first, s0_s1.second);
+        }
+
+        // #pragma omp parallel for schedule(dynamic) collapse(2)
+        for (int mu = 0; mu < n_abf; ++mu)
+        {
+            for (const int ik : kpoints_local)
+            {
+                for (int isp = 0; isp != n_spin; isp++)
+                {
+                    auto desc_C_mnk =
+                        use_kblacs
+                            ? transform_Cs2mnk_kblacs(ik, ik, mu, Cs_IJ_k, wing_blacs_h, nullptr,
+                                                      isp)
+                            : transform_Cs2mnk(ik, mu, Cs_IJ, isp);
+                    auto &desc_nband_nband = desc_C_mnk.first;
+                    auto &C_mnk = desc_C_mnk.second;
+                    print_wing_cmnk_probe("full_bz", mu, kfrac_band[ik], desc_nband_nband, C_mnk,
+                                          debug);
+                    if (static_body_audit)
+                    {
+                        for (int iband = 0; iband != n_states; ++iband)
+                        {
+                            const int loc_m = desc_nband_nband.indx_g2l_r(iband);
+                            if (loc_m < 0) continue;
+                            for (int jband = 0; jband != n_states; ++jband)
+                            {
+                                const int loc_n = desc_nband_nband.indx_g2l_c(jband);
+                                if (loc_n < 0) continue;
+                                static_body_vertices.at(static_body_audit_vertex_index(
+                                    isp, ik, mu, iband, jband, nk, n_abf, n_states)) =
+                                    C_mnk(loc_m, loc_n);
+                            }
+                        }
+                    }
+                    const bool use_soc_wing = meanfield_df.get_n_spinor() > 1;
+                    const auto &eigenvalues = this->meanfield_df.get_eigenvals();
+                    const auto &wg = this->meanfield_df.get_weight()[isp];
+                    const auto &velocity = this->velocity_[isp][ik];
+                    const auto degenerate_groups =
+                        fd_reference.enabled
+                            ? HeadwingDegenerateGroups(eigenvalues[isp], ik, n_states)
+                            : HeadwingDegenerateGroups{};
+                    auto *wing_mu_for_mu = local_wing_mu.data() + as_size(mu) * this->omega.size() * 3;
+                    auto *wing_mu_k_iomega0_for_mu =
+                        local_wing_mu_k_iomega0.data() + as_size(ik * n_abf + mu) * 3;
+
+                    if (fd_reference.enabled)
+                    {
+                        for (int iband = 0; iband != n_states; ++iband)
+                        {
+                            const int loc_m = desc_nband_nband.indx_g2l_r(iband);
+                            if (loc_m < 0) continue;
+                            const double minus_fd_derivative = -fermi_dirac_derivative(
+                                degenerate_groups.mean_energy(iband)
+                                    - fd_reference.chemical_potential_ha,
+                                fd_reference.kbt_ha);
+                            // Tr_P(C_mu v_alpha), with each distributed C_mn owned once.
+                            for (int jband = 0; jband != n_states; ++jband)
+                            {
+                                const int loc_n = desc_nband_nband.indx_g2l_c(jband);
+                                if (loc_n < 0 || !degenerate_groups.same(iband, jband))
+                                    continue;
+                                if (iband == jband)
+                                    local_static_intraband_wing_mu[as_size(mu)] -=
+                                        full_bz_kpoint_weight * minus_fd_derivative *
+                                        C_mnk(loc_m, loc_n);
+                                const std::array<std::complex<double>, 3> block_velocity{
+                                    velocity[0](jband, iband), velocity[1](jband, iband),
+                                    velocity[2](jband, iband)};
+                                accumulate_dynamic_intraband_wing_for_state(
+                                    omega, block_velocity, C_mnk(loc_m, loc_n), minus_fd_derivative,
+                                    full_bz_kpoint_weight, wing_mu_for_mu);
+                            }
+                        }
+                    }
+
+                    for (int iocc = 0; iocc != n_states; iocc++)
+                    {
+                        const int loc_m = desc_nband_nband.indx_g2l_r(iocc);
+                        if (loc_m < 0) continue;
+
+                        for (int iunocc = iocc + 1; iunocc != n_states; iunocc++)
+                        {
+                            const double retained = retained_band_pair_weight(isp, ik, iocc, iunocc);
+                            if (retained == 0.0) continue;
+                            const int loc_n = desc_nband_nband.indx_g2l_c(iunocc);
+                            if (loc_n < 0) continue;
+
+                            const double egap =
+                                eigenvalues[isp](ik, iunocc) - eigenvalues[isp](ik, iocc);
+                            if (fd_reference.enabled && degenerate_groups.same(iocc, iunocc)) continue;
+                            double factor1 = 0.0;
+                            double factor2 = 0.0;
+                            if (fd_reference.enabled)
+                            {
+                                // Combine time-reversal partners before any degenerate division.
+                                factor1 = headwing_transition_weight(
+                                    wg(ik, iocc), wg(ik, iunocc), n_spin, use_soc_wing);
+                            }
+                            else if (use_soc_wing)
+                            {
+                                factor1 = wg(ik, iocc) * (1.0 - wg(ik, iunocc) * nk);
+                                factor2 = wg(ik, iunocc) * (1.0 - wg(ik, iocc) * nk);
+                            }
+                            else
+                            {
+                                factor1 = wg(ik, iocc) / 2 * n_spin *
+                                          (1.0 - wg(ik, iunocc) / 2 * n_spin * nk);
+                                factor2 = wg(ik, iunocc) / 2 * n_spin *
+                                          (1.0 - wg(ik, iocc) / 2 * n_spin * nk);
+                            }
+                            if (factor1 <= 1.e-8 && factor2 <= 1.e-8) continue;
+                            factor1 *= retained;
+                            factor2 *= retained;
+
+                            const auto c_mn = C_mnk(loc_m, loc_n);
+                            const std::array<std::complex<double>, 3> velocity_unocc_occ{
+                                velocity[0](iunocc, iocc), velocity[1](iunocc, iocc),
+                                velocity[2](iunocc, iocc)};
+                            accumulate_wing_mu_for_pair(this->omega, velocity_unocc_occ, c_mn, egap,
+                                                        2.0 * factor1, 2.0 * factor2, wing_mu_for_mu,
+                                                        wing_mu_k_iomega0_for_mu);
+                        }
+                    }
+                }
+                // profiler.stop("compute_wing");
+            }
+        }
+
+        if (comm_h.is_root())
+        {
+            for (int ik = 0; ik != nk; ++ik)
+            {
+                const auto begin = local_wing_mu_k_iomega0.begin() + as_size(ik * n_abf) * 3;
+                const auto end = begin + as_size(n_abf) * 3;
+                print_wing_mu_k_contribution_gram("full_bz", ik, kfrac_band[ik],
+                                                  {begin, end}, n_abf);
+            }
+        }
     if (use_kblacs)
     {
         Cs_IJ_k.clear();
         profiler.stop("headwing_transform_Cs2mnk_kblacs_para");
+    }
     }
 
     profiler.start("Comm_wing");
