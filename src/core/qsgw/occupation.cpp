@@ -143,10 +143,23 @@ OccupationResult update_qsgw_occupations(
         throw std::invalid_argument(
             "QSGW live and immutable reference mean fields must not alias");
     }
-    if (settings.temperature_kelvin != 0.0)
+    if (!std::isfinite(settings.temperature_kelvin) || settings.temperature_kelvin < 0.0 ||
+        !std::isfinite(settings.kbt_ha) || settings.kbt_ha < 0.0)
     {
-        throw std::invalid_argument("Finite-temperature QSGW occupations are not implemented");
+        throw std::invalid_argument(
+            "QSGW occupation temperature and kbt_ha must be finite and nonnegative");
     }
+    if (settings.temperature_kelvin > 0.0 && settings.kbt_ha > 0.0)
+    {
+        throw std::invalid_argument(
+            "QSGW occupation settings must not specify both temperature_kelvin and kbt_ha");
+    }
+    constexpr double kBoltzmannHaPerKelvin = 3.166811563455607e-6;
+    const double kbt_ha = settings.kbt_ha > 0.0
+                              ? settings.kbt_ha
+                              : (settings.temperature_kelvin > 0.0
+                                     ? settings.temperature_kelvin * kBoltzmannHaPerKelvin
+                                     : 0.0);
     if (!std::isfinite(settings.degeneracy_tolerance_ha) ||
         !std::isfinite(settings.electron_tolerance) ||
         !(settings.degeneracy_tolerance_ha > 0.0) ||
@@ -224,134 +237,270 @@ OccupationResult update_qsgw_occupations(
     {
         spin_weights.zero_out();
     }
-    // On dense meshes the same charge is accumulated in two different orders.
-    // Keep the filling ledger in extended precision, rather than weakening the
-    // absolute charge tolerance to accommodate order-dependent roundoff.
-    long double remaining = total_electrons;
-    for (std::size_t begin = 0; begin < states.size();)
-    {
-        std::size_t end = begin + 1;
-        while (end < states.size() &&
-               std::abs(states[end].energy - states[begin].energy) <=
-                   settings.degeneracy_tolerance_ha)
-        {
-            ++end;
-        }
-
-        long double group_capacity = 0.0L;
-        for (std::size_t index = begin; index < end; ++index)
-        {
-            group_capacity += states[index].capacity;
-        }
-        const double fraction =
-            group_capacity > 0.0L
-                ? static_cast<double>(std::clamp(remaining / group_capacity, 0.0L, 1.0L))
-                : 0.0;
-        for (std::size_t index = begin; index < end; ++index)
-        {
-            const State& state = states[index];
-            updated_weights[state.spin](state.kpoint, state.band) =
-                fraction * state.capacity;
-        }
-        remaining -= fraction * group_capacity;
-        if (remaining < settings.electron_tolerance)
-        {
-            remaining = 0.0;
-        }
-        begin = end;
-    }
-    if (remaining > settings.electron_tolerance)
-    {
-        throw std::runtime_error("QSGW global occupation filling did not conserve charge");
-    }
 
     OccupationResult result;
-    long double filled_electrons = 0.0L;
-    double filling_vbm = -std::numeric_limits<double>::infinity();
-    double filling_cbm = std::numeric_limits<double>::infinity();
-    double lowest_active_energy = std::numeric_limits<double>::infinity();
-    double highest_active_energy = -std::numeric_limits<double>::infinity();
-    for (const State& state: states)
+    if (kbt_ha > 0.0)
     {
-        const double occupation =
-            updated_weights[state.spin](state.kpoint, state.band);
-        filled_electrons += occupation;
-        if (state.capacity <= settings.electron_tolerance)
+        const auto fermi_dirac = [kbt_ha](const double energy, const double mu) -> double {
+            const double x = (energy - mu) / kbt_ha;
+            if (x >= 0.0)
+            {
+                if (x > 700.0) return 0.0;
+                const double emx = std::exp(-x);
+                return emx / (1.0 + emx);
+            }
+            if (x < -700.0) return 1.0;
+            return 1.0 / (1.0 + std::exp(x));
+        };
+        const auto electron_sum = [&](const double mu) -> long double {
+            long double sum = 0.0L;
+            for (const State& state : states)
+            {
+                if (state.capacity <= 0.0) continue;
+                sum += static_cast<long double>(state.capacity) *
+                       static_cast<long double>(fermi_dirac(state.energy, mu));
+            }
+            return sum;
+        };
+
+        double mu = 0.0;
+        if (total_electrons <= settings.electron_tolerance)
         {
-            continue;
+            mu = states.front().energy - 50.0 * kbt_ha;
         }
-        lowest_active_energy = std::min(lowest_active_energy, state.energy);
-        highest_active_energy = std::max(highest_active_energy, state.energy);
-        if (occupation > settings.electron_tolerance)
+        else if (static_cast<long double>(total_electrons) >=
+                 total_capacity - static_cast<long double>(settings.electron_tolerance))
         {
-            filling_vbm = std::max(filling_vbm, state.energy);
+            mu = states.back().energy + 50.0 * kbt_ha;
         }
-        if (occupation < state.capacity - settings.electron_tolerance)
+        else
         {
-            filling_cbm = std::min(filling_cbm, state.energy);
+            double lo = states.front().energy - 50.0 * kbt_ha;
+            double hi = states.back().energy + 50.0 * kbt_ha;
+            double span = std::max(1.0, hi - lo);
+            for (int expand = 0; expand < 60 && electron_sum(lo) > total_electrons; ++expand)
+            {
+                lo -= span;
+                span *= 2.0;
+            }
+            span = std::max(1.0, hi - lo);
+            for (int expand = 0; expand < 60 && electron_sum(hi) < total_electrons; ++expand)
+            {
+                hi += span;
+                span *= 2.0;
+            }
+            if (electron_sum(lo) > total_electrons + settings.electron_tolerance ||
+                electron_sum(hi) < total_electrons - settings.electron_tolerance)
+            {
+                throw std::runtime_error(
+                    "QSGW finite-temperature occupation solver failed to bracket chemical potential");
+            }
+            const long double target = static_cast<long double>(total_electrons);
+            const long double tol =
+                1.0e-14L * std::max(1.0L, std::abs(target));
+            for (int iter = 0; iter < 200; ++iter)
+            {
+                mu = 0.5 * (lo + hi);
+                const long double current = electron_sum(mu);
+                if (std::abs(current - target) <= tol ||
+                    (hi - lo) <= 4.0 * std::numeric_limits<double>::epsilon() *
+                                     std::max({1.0, std::abs(lo), std::abs(hi)}))
+                {
+                    break;
+                }
+                if (current < target)
+                {
+                    lo = mu;
+                }
+                else
+                {
+                    hi = mu;
+                }
+            }
+            mu = 0.5 * (lo + hi);
         }
-        if (occupation > settings.electron_tolerance &&
-            occupation < state.capacity - settings.electron_tolerance)
+
+        long double filled_electrons = 0.0L;
+        double vbm = -std::numeric_limits<double>::infinity();
+        double cbm = std::numeric_limits<double>::infinity();
+        constexpr double kPartialTol = 1.0e-4;
+        for (const State& state : states)
+        {
+            const double occ_frac = state.capacity > 0.0 ? fermi_dirac(state.energy, mu) : 0.0;
+            const double occupation = occ_frac * state.capacity;
+            updated_weights[state.spin](state.kpoint, state.band) = occupation;
+            filled_electrons += static_cast<long double>(occupation);
+            if (state.capacity <= settings.electron_tolerance) continue;
+            if (occ_frac >= 0.5)
+            {
+                vbm = std::max(vbm, state.energy);
+            }
+            else
+            {
+                cbm = std::min(cbm, state.energy);
+            }
+            if (occ_frac > kPartialTol && occ_frac < 1.0 - kPartialTol)
+            {
+                result.metallic = true;
+            }
+        }
+
+        if (!std::isfinite(vbm)) vbm = states.front().energy;
+        if (!std::isfinite(cbm)) cbm = states.back().energy;
+        result.chemical_potential = mu;
+        result.vbm = vbm;
+        result.cbm = cbm;
+        const double manifold_gap = cbm - vbm;
+        if (manifold_gap <= settings.degeneracy_tolerance_ha)
         {
             result.metallic = true;
         }
-    }
-
-    if (!std::isfinite(filling_vbm))
-    {
-        filling_vbm = std::isfinite(lowest_active_energy)
-                           ? lowest_active_energy
-                           : states.front().energy;
-    }
-    if (!std::isfinite(filling_cbm))
-    {
-        filling_cbm = std::isfinite(highest_active_energy)
-                           ? highest_active_energy
-                           : states.back().energy;
-    }
-    result.chemical_potential =
-        0.5 * (filling_vbm + filling_cbm);
-
-    result.vbm = -std::numeric_limits<double>::infinity();
-    result.cbm = std::numeric_limits<double>::infinity();
-    for (const State& state: states)
-    {
-        const double reference_occupation =
-            reference_meanfield.get_weight()[state.spin](
-                state.kpoint, state.band);
-        if (reference_occupation > settings.electron_tolerance)
+        result.gap = result.metallic ? 0.0 : manifold_gap;
+        result.electron_count = static_cast<double>(filled_electrons);
+        const double charge_tol =
+            std::max(settings.electron_tolerance, 1.0e-12 * std::max(1.0, std::abs(total_electrons)));
+        if (std::abs(result.electron_count - total_electrons) > charge_tol)
         {
-            result.vbm = std::max(result.vbm, state.energy);
+            throw std::runtime_error("QSGW updated finite-temperature occupations do not conserve charge");
         }
-        if (reference_occupation <
-            state.capacity - settings.electron_tolerance)
+    }
+    else
+    {
+        // On dense meshes the same charge is accumulated in two different orders.
+        // Keep the filling ledger in extended precision, rather than weakening the
+        // absolute charge tolerance to accommodate order-dependent roundoff.
+        long double remaining = total_electrons;
+        for (std::size_t begin = 0; begin < states.size();)
         {
-            result.cbm = std::min(result.cbm, state.energy);
+            std::size_t end = begin + 1;
+            while (end < states.size() &&
+                   std::abs(states[end].energy - states[begin].energy) <=
+                       settings.degeneracy_tolerance_ha)
+            {
+                ++end;
+            }
+
+            long double group_capacity = 0.0L;
+            for (std::size_t index = begin; index < end; ++index)
+            {
+                group_capacity += states[index].capacity;
+            }
+            const double fraction =
+                group_capacity > 0.0L
+                    ? static_cast<double>(std::clamp(remaining / group_capacity, 0.0L, 1.0L))
+                    : 0.0;
+            for (std::size_t index = begin; index < end; ++index)
+            {
+                const State& state = states[index];
+                updated_weights[state.spin](state.kpoint, state.band) =
+                    fraction * state.capacity;
+            }
+            remaining -= fraction * group_capacity;
+            if (remaining < settings.electron_tolerance)
+            {
+                remaining = 0.0;
+            }
+            begin = end;
         }
-        if (reference_occupation > settings.electron_tolerance &&
-            reference_occupation <
+        if (remaining > settings.electron_tolerance)
+        {
+            throw std::runtime_error("QSGW global occupation filling did not conserve charge");
+        }
+
+        long double filled_electrons = 0.0L;
+        double filling_vbm = -std::numeric_limits<double>::infinity();
+        double filling_cbm = std::numeric_limits<double>::infinity();
+        double lowest_active_energy = std::numeric_limits<double>::infinity();
+        double highest_active_energy = -std::numeric_limits<double>::infinity();
+        for (const State& state: states)
+        {
+            const double occupation =
+                updated_weights[state.spin](state.kpoint, state.band);
+            filled_electrons += occupation;
+            if (state.capacity <= settings.electron_tolerance)
+            {
+                continue;
+            }
+            lowest_active_energy = std::min(lowest_active_energy, state.energy);
+            highest_active_energy = std::max(highest_active_energy, state.energy);
+            if (occupation > settings.electron_tolerance)
+            {
+                filling_vbm = std::max(filling_vbm, state.energy);
+            }
+            if (occupation < state.capacity - settings.electron_tolerance)
+            {
+                filling_cbm = std::min(filling_cbm, state.energy);
+            }
+            if (occupation > settings.electron_tolerance &&
+                occupation < state.capacity - settings.electron_tolerance)
+            {
+                result.metallic = true;
+            }
+        }
+
+        if (!std::isfinite(filling_vbm))
+        {
+            filling_vbm = std::isfinite(lowest_active_energy)
+                               ? lowest_active_energy
+                               : states.front().energy;
+        }
+        if (!std::isfinite(filling_cbm))
+        {
+            filling_cbm = std::isfinite(highest_active_energy)
+                               ? highest_active_energy
+                               : states.back().energy;
+        }
+        result.chemical_potential =
+            0.5 * (filling_vbm + filling_cbm);
+
+        result.vbm = -std::numeric_limits<double>::infinity();
+        result.cbm = std::numeric_limits<double>::infinity();
+        for (const State& state: states)
+        {
+            const double reference_occupation =
+                reference_meanfield.get_weight()[state.spin](
+                    state.kpoint, state.band);
+            if (reference_occupation > settings.electron_tolerance)
+            {
+                result.vbm = std::max(result.vbm, state.energy);
+            }
+            if (reference_occupation <
                 state.capacity - settings.electron_tolerance)
+            {
+                result.cbm = std::min(result.cbm, state.energy);
+            }
+            if (reference_occupation > settings.electron_tolerance &&
+                reference_occupation <
+                    state.capacity - settings.electron_tolerance)
+            {
+                result.metallic = true;
+            }
+        }
+        if (!std::isfinite(result.vbm)) result.vbm = filling_vbm;
+        if (!std::isfinite(result.cbm)) result.cbm = filling_cbm;
+        const double manifold_gap = result.cbm - result.vbm;
+        if (manifold_gap <= settings.degeneracy_tolerance_ha)
         {
             result.metallic = true;
         }
-    }
-    if (!std::isfinite(result.vbm)) result.vbm = filling_vbm;
-    if (!std::isfinite(result.cbm)) result.cbm = filling_cbm;
-    const double manifold_gap = result.cbm - result.vbm;
-    if (manifold_gap <= settings.degeneracy_tolerance_ha)
-    {
-        result.metallic = true;
-    }
-    result.gap = result.metallic ? 0.0 : manifold_gap;
+        result.gap = result.metallic ? 0.0 : manifold_gap;
 
-    result.electron_count = static_cast<double>(filled_electrons);
-    if (std::abs(result.electron_count - total_electrons) >
-        settings.electron_tolerance)
-    {
-        throw std::runtime_error("QSGW updated occupations do not conserve charge");
+        result.electron_count = static_cast<double>(filled_electrons);
+        if (std::abs(result.electron_count - total_electrons) >
+            settings.electron_tolerance)
+        {
+            throw std::runtime_error("QSGW updated occupations do not conserve charge");
+        }
     }
+
     live_meanfield.get_weight() = std::move(updated_weights);
     live_meanfield.get_efermi() = result.chemical_potential;
+    if (live_meanfield.get_fermi_dirac_reference().enabled)
+    {
+        auto fd_ref = live_meanfield.get_fermi_dirac_reference();
+        fd_ref.chemical_potential_ha = result.chemical_potential;
+        live_meanfield.set_fermi_dirac_reference(fd_ref);
+    }
     return result;
 }
 

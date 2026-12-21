@@ -224,6 +224,82 @@ void test_zero_weight_kpoint_has_zero_storage_capacity()
     assert_close(result.electron_count, 2.0);
 }
 
+void test_finite_temperature_fermi_dirac_conserves_charge_and_syncs_reference()
+{
+    MeanField reference(2, 2, 2, 2, 1);
+    reference.get_weight()[0].zero_out();
+    reference.get_weight()[1].zero_out();
+    reference.get_weight()[0](0, 0) = 0.5;
+    reference.get_weight()[0](1, 0) = 0.5;
+    reference.get_weight()[1](0, 0) = 0.5;
+    reference.get_weight()[1](1, 0) = 0.5;
+
+    librpa_int::FermiDiracReference fd_ref;
+    fd_ref.enabled = true;
+    fd_ref.kbt_ha = 0.01;
+    fd_ref.chemical_potential_ha = -0.1;
+    reference.set_fermi_dirac_reference(fd_ref);
+
+    MeanField live = reference;
+    live.get_eigenvals()[0](0, 0) = -0.02;
+    live.get_eigenvals()[0](0, 1) = 0.01;
+    live.get_eigenvals()[0](1, 0) = 0.015;
+    live.get_eigenvals()[0](1, 1) = 0.03;
+    live.get_eigenvals()[1](0, 0) = -0.01;
+    live.get_eigenvals()[1](0, 1) = 0.02;
+    live.get_eigenvals()[1](1, 0) = 0.0;
+    live.get_eigenvals()[1](1, 1) = 0.04;
+
+    OccupationSettings settings;
+    settings.kbt_ha = 0.01;
+    const std::vector<double> kpoint_weights{0.5, 0.5};
+    const auto result = update_qsgw_occupations(live, reference, kpoint_weights, 2.0, settings);
+
+    assert_close(result.electron_count, 2.0, 1.0e-12);
+    assert_close(stored_total_weight(live), 2.0, 1.0e-12);
+    assert_close(live.get_efermi(), result.chemical_potential, 1.0e-12);
+    assert(live.get_fermi_dirac_reference().enabled);
+    assert_close(live.get_fermi_dirac_reference().chemical_potential_ha, result.chemical_potential, 1.0e-12);
+    assert(result.metallic);
+
+    for (int spin = 0; spin < 2; ++spin)
+    {
+        for (int kpoint = 0; kpoint < 2; ++kpoint)
+        {
+            for (int band = 0; band < 2; ++band)
+            {
+                const double x = (live.get_eigenvals()[spin](kpoint, band) - result.chemical_potential) / settings.kbt_ha;
+                const double expected = kpoint_weights[kpoint] / (1.0 + std::exp(x));
+                assert_close(live.get_weight()[spin](kpoint, band), expected, 1.0e-12);
+            }
+        }
+    }
+}
+
+void test_finite_temperature_validation_and_kelvin_input()
+{
+    MeanField meanfield(1, 1, 2, 2, 1);
+    meanfield.get_weight()[0].zero_out();
+    meanfield.get_weight()[0](0, 0) = 2.0;
+    meanfield.get_eigenvals()[0](0, 0) = -0.005;
+    meanfield.get_eigenvals()[0](0, 1) = 0.005;
+
+    OccupationSettings kelvin_settings;
+    kelvin_settings.temperature_kelvin = 300.0;
+    const auto kelvin_result = analyze_qsgw_occupations(meanfield, {1.0}, 2.0, kelvin_settings);
+    assert_close(kelvin_result.electron_count, 2.0, 1.0e-12);
+    assert_close(kelvin_result.chemical_potential, 0.0, 1.0e-12);
+
+    OccupationSettings negative_kbt;
+    negative_kbt.kbt_ha = -1.0e-4;
+    assert_invalid_argument([&]() { analyze_qsgw_occupations(meanfield, {1.0}, 2.0, negative_kbt); });
+
+    OccupationSettings conflicting;
+    conflicting.temperature_kelvin = 300.0;
+    conflicting.kbt_ha = 0.05;
+    assert_invalid_argument([&]() { analyze_qsgw_occupations(meanfield, {1.0}, 2.0, conflicting); });
+}
+
 }  // namespace
 
 int main()
@@ -236,6 +312,8 @@ int main()
     test_overlapping_reference_manifolds_report_zero_gap();
     test_spinor_capacity_is_one_electron_per_state();
     test_zero_weight_kpoint_has_zero_storage_capacity();
+    test_finite_temperature_fermi_dirac_conserves_charge_and_syncs_reference();
+    test_finite_temperature_validation_and_kelvin_input();
     std::cout << "test_qsgw_occupation: all tests passed\n";
     return 0;
 }

@@ -755,9 +755,13 @@ int main(int argc, char** argv)
         {"overflowing period product", [](auto&, auto& pbc) {
              pbc.period = {std::numeric_limits<int>::max(), 2, 2};
          }}};
-    for (const auto& [name, mutate] : invalid)
+    for (const auto& item : invalid)
+    {
+        const auto& name = item.first;
+        const auto mutate = item.second;
         tests.emplace_back("collective rejection: " + name,
                            [&, mutate] { check_rejection(comm, mutate); });
+    }
     tests.emplace_back("zero-local-size rank still rejects missing q",
                        [&]
                        {

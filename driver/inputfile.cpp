@@ -339,8 +339,8 @@ static void validate_input_parameters()
     }
     if (!params.fn_thermal_gw_grid.empty())
     {
-        if (task != "rpa" && task != "g0w0" && task != "g0w0_band")
-            throw std::runtime_error("fn_thermal_gw_grid requires task=rpa, g0w0 or g0w0_band");
+        if (task != "rpa" && task != "g0w0" && task != "g0w0_band" && task != "qsgw")
+            throw std::runtime_error("fn_thermal_gw_grid requires task=rpa, g0w0, g0w0_band or qsgw");
         if (driver::opts.tfgrids_type != LIBRPA_TFGRID_FD_MATSUBARA)
             throw std::runtime_error("fn_thermal_gw_grid requires tfgrids_type=fd_matsubara");
     }

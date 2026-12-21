@@ -304,7 +304,8 @@ SigmaMatrixMap collect_sigma_root(const librpa_int::G0W0& self_energy, const Mea
     return result;
 }
 
-SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap& sigma,
+SpinKMatrixMap build_correlation_map(const MeanField& live, const MeanField& reference,
+                                     const SigmaMatrixMap& sigma,
                                      const std::vector<double>& frequencies,
                                      const LibrpaOptions& options)
 {
@@ -319,14 +320,28 @@ SpinKMatrixMap build_correlation_map(const MeanField& live, const SigmaMatrixMap
     settings.n_params_anacon_resample = options.n_params_anacon_resample < 0
                                             ? options.n_params_anacon
                                             : options.n_params_anacon_resample;
+    settings.is_fd_matsubara = options.tfgrids_type == LIBRPA_TFGRID_FD_MATSUBARA;
 
+    const SpinKMatrixMap rotation = reference_basis_rotation(live, reference);
     SpinKMatrixMap result;
     for (int spin = 0; spin < live.get_n_spins(); ++spin)
     {
         for (int kpoint = 0; kpoint < live.get_n_kpoints(); ++kpoint)
         {
-            result[spin][kpoint] = build_qsgw_correlation_potential(
-                live, frequencies, sigma.at(spin).at(kpoint), spin, kpoint, settings);
+            const auto& u = rotation.at(spin).at(kpoint);
+            const auto u_dag = transpose(u, true);
+            std::map<double, Matz> sigma_eigen;
+            for (const double frequency : frequencies)
+            {
+                const auto& s_ref = sigma.at(spin).at(kpoint).at(frequency);
+                const Matz aligned(s_ref.nr(), s_ref.nc(), s_ref.ptr(), s_ref.major(), u.major());
+                sigma_eigen[frequency] = u_dag * aligned * u;
+            }
+            const Matz vc_eigen = build_qsgw_correlation_potential(
+                live, frequencies, sigma_eigen, spin, kpoint, settings);
+            const Matz vc_aligned(vc_eigen.nr(), vc_eigen.nc(), vc_eigen.ptr(), vc_eigen.major(),
+                                  u.major());
+            result[spin][kpoint] = u * vc_aligned * u_dag;
         }
     }
     return result;
@@ -340,7 +355,8 @@ void write_qsgw_qp_state(std::ostream& output, int state_index, int update,
                          const SpinKMatrixMap& rotation, const SpinKMatrixMap& entering_hamiltonian,
                          const SpinKMatrixMap& reference_hamiltonian, const SpinKMatrixMap& dft_vxc,
                          const SpinKMatrixMap* delta_hartree, const SpinKMatrixMap& exchange,
-                         const SigmaMatrixMap& sigma, const librpa_int::TFGrids& tfg,
+                         const SigmaMatrixMap& sigma, const std::vector<double>& frequencies,
+                         const librpa_int::TFGrids& tfg,
                          const std::vector<double>& kpoint_weights, const LibrpaOptions& options,
                          const TaskControls& controls,
                          const std::function<void(OutputKind, const std::string&, int, int)>& emit)
@@ -349,7 +365,6 @@ void write_qsgw_qp_state(std::ostream& output, int state_index, int update,
     const int high = std::min(live.get_n_states(), controls.i_state_high);
     const int n = high - low, nk = live.get_n_kpoints(), ns = live.get_n_spins();
     if (n <= 0) return;
-    const auto frequencies = tfg.get_freq_nodes();
     std::vector<int> iks(nk);
     std::iota(iks.begin(), iks.end(), 0);
     std::vector<double> potential(ns * nk * n), exx(potential.size());
@@ -387,8 +402,8 @@ void write_qsgw_qp_state(std::ostream& output, int state_index, int update,
     std::vector<double> real(potential.size()), imag(potential.size()), eqp(potential.size());
     std::vector<int> info(potential.size());
     solve_qsgw_qpe_diagonal(live, tfg, options, diagonal, iks, nk, iks.data(), low, n,
-                                        potential.data(), exx.data(), real.data(), imag.data(),
-                                        eqp.data(), "QSGW entering-state G0W0", info.data());
+                            potential.data(), exx.data(), real.data(), imag.data(), eqp.data(),
+                            "QSGW entering-state G0W0", info.data(), &frequencies);
     for (int spin = 0; spin < ns; ++spin)
         for (int kpoint = 0; kpoint < nk; ++kpoint)
             for (int band = low; band < high; ++band)
@@ -765,9 +780,13 @@ void Task::run()
             reference.get_n_kpoints(), dataset->pbc.period.x, dataset->pbc.period.y,
             dataset->pbc.period.z, controls_.qsgw_mixer.c_str(), effective_mixer.c_str(),
             mixing_beta);
+    OccupationSettings occupation_settings;
+    if (reference.get_fermi_dirac_reference().enabled)
+        occupation_settings.kbt_ha = reference.get_fermi_dirac_reference().kbt_ha;
     const double electron_count = physical_electron_count(reference, dataset->pbc.weight_k);
     const OccupationResult initial_occupations =
-        analyze_qsgw_occupations(reference, dataset->pbc.weight_k, electron_count);
+        analyze_qsgw_occupations(reference, dataset->pbc.weight_k, electron_count,
+                                 occupation_settings);
     const SpinKMatrixMap reference_hamiltonian = build_reference_hamiltonian(reference);
 
     VelocityMatrix reference_velocity;
@@ -791,6 +810,8 @@ void Task::run()
     if (compute_band)
     {
         dataset->mf_band.get_efermi() = reference.get_efermi();
+        if (reference.get_fermi_dirac_reference().enabled)
+            dataset->mf_band.set_fermi_dirac_reference(reference.get_fermi_dirac_reference());
         band_reference = dataset->mf_band;
         band_reference_hamiltonian = build_reference_hamiltonian(*band_reference);
     }
@@ -1321,7 +1342,7 @@ void Task::run()
             dataset->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(
                 dataset->blacs_h, opts.use_gpu == LIBRPA_SWITCH_ON);
         }
-        const std::vector<double> frequencies = dataset->tfg.get_freq_nodes();
+        const std::vector<double> frequencies = dataset->p_g0w0->get_sigc_frequency_nodes();
         const SigmaMatrixMap sigma =
             collect_sigma_root(*dataset->p_g0w0, reference, frequencies, dataset->comm_h);
 
@@ -1365,7 +1386,7 @@ void Task::run()
                         entering_state == 0 ? reference_hamiltonian : current_hamiltonian,
                         reference_hamiltonian, dft_vxc,
                         controls_.qsgw_update_hartree ? &delta_hartree : nullptr, exchange, sigma,
-                        dataset->tfg, dataset->pbc.weight_k, opts, controls_, emit);
+                        frequencies, dataset->tfg, dataset->pbc.weight_k, opts, controls_, emit);
                     if (compute_band)
                         write_qsgw_qp_state(
                             qp_output, entering_state, iteration, "band", dataset->mf_band,
@@ -1374,7 +1395,8 @@ void Task::run()
                                                 : current_band_hamiltonian,
                             band_reference_hamiltonian, dft_vxc_band,
                             controls_.qsgw_update_hartree ? &delta_hartree_band : nullptr,
-                            exchange_band, sigma_band, dataset->tfg, {}, opts, controls_, emit);
+                            exchange_band, sigma_band, frequencies, dataset->tfg, {}, opts,
+                            controls_, emit);
                     output_text(OutputKind::Quasiparticles, qp_output.str(), 0, 0, true);
                     qp_output.str("");
                 });
@@ -1390,12 +1412,12 @@ void Task::run()
             [&]
             {
                 const SpinKMatrixMap correlation =
-                    build_correlation_map(dataset->mf, sigma, frequencies, opts);
+                    build_correlation_map(dataset->mf, reference, sigma, frequencies, opts);
                 SpinKMatrixMap correlation_band;
                 if (compute_band)
                 {
-                    correlation_band =
-                        build_correlation_map(dataset->mf_band, sigma_band, frequencies, opts);
+                    correlation_band = build_correlation_map(dataset->mf_band, *band_reference,
+                                                             sigma_band, frequencies, opts);
                 }
                 const SpinKMatrixMap raw_uncut = assemble_effective_hamiltonian(
                     reference_hamiltonian, dft_vxc, exchange, correlation,
@@ -1480,14 +1502,23 @@ void Task::run()
                                                                   mixed_band_hamiltonian);
             dataset->is_band_calc_done = true;
         }
-        const OccupationResult occupations =
-            update_qsgw_occupations(dataset->mf, reference, dataset->pbc.weight_k, electron_count);
+        const OccupationResult occupations = update_qsgw_occupations(
+            dataset->mf, reference, dataset->pbc.weight_k, electron_count, occupation_settings);
         if (controls_.qsgw_output_qp && dataset->comm_h.is_root())
         {
             qp_rotation = diagonalization.unitary;
             if (compute_band) qp_band_rotation = band_diagonalization->unitary;
         }
-        if (compute_band) dataset->mf_band.get_efermi() = occupations.chemical_potential;
+        if (compute_band)
+        {
+            dataset->mf_band.get_efermi() = occupations.chemical_potential;
+            if (dataset->mf_band.get_fermi_dirac_reference().enabled)
+            {
+                auto fd_ref = dataset->mf_band.get_fermi_dirac_reference();
+                fd_ref.chemical_potential_ha = occupations.chemical_potential;
+                dataset->mf_band.set_fermi_dirac_reference(fd_ref);
+            }
+        }
         // Evaluate the density-induced operator even on the last requested update.
         // This is a Hartree contraction only; it does not perform another GW build.
         evaluate_hartree();

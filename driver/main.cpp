@@ -196,7 +196,8 @@ int main(int argc, char **argv)
         parse_inputfile_to_params(input_filename);
         // Early check of task to fail quickly in case
         task_t task = get_task(driver_params.task);
-        const bool gw_task = task == task_t::G0W0 || task == task_t::G0W0_band;
+        const bool gw_task =
+            task == task_t::G0W0 || task == task_t::G0W0_band || task == task_t::QSGW;
         if (!driver_params.fn_thermal_tau_grid.empty() && task != task_t::RPA && !gw_task)
             throw std::runtime_error("fn_thermal_tau_grid requires an RPA or GW task");
         if (gw_task && !driver_params.fn_thermal_tau_grid.empty() &&

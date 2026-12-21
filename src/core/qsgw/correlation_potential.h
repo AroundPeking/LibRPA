@@ -27,6 +27,7 @@ struct CorrelationPotentialSettings
     double anacon_ridge_den_weight = 10.0;
     int n_params_anacon = -1;
     int n_params_anacon_resample = -1;
+    bool is_fd_matsubara = false;
     std::vector<cplxdb> resample_imagfreqs;
 };
 

@@ -12,6 +12,7 @@ namespace qsgw
 struct OccupationSettings
 {
     double temperature_kelvin = 0.0;
+    double kbt_ha = 0.0;
     double degeneracy_tolerance_ha = 1.0e-10;
     double electron_tolerance = 1.0e-12;
 };

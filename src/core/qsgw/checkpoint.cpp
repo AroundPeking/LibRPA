@@ -97,6 +97,12 @@ MeanField read_meanfield(std::istream& input, const MeanField& reference)
             throw std::runtime_error("QSGW checkpoint mean-field dimensions differ from the input");
     MeanField result = reference;
     result.get_efermi() = get_real(input);
+    if (result.get_fermi_dirac_reference().enabled)
+    {
+        auto fd_ref = result.get_fermi_dirac_reference();
+        fd_ref.chemical_potential_ha = result.get_efermi();
+        result.set_fermi_dirac_reference(fd_ref);
+    }
     for (int spin = 0; spin < result.get_n_spins(); ++spin)
     {
         for (int k = 0; k < result.get_n_kpoints(); ++k)
@@ -636,6 +642,12 @@ IterationSummary read_qsgw_checkpoint(const std::string& filename, const Checkpo
 void broadcast_checkpoint_meanfield(MeanField& live, const MpiCommHandler& communicator)
 {
     communicator.bcast(&live.get_efermi(), 1, 0);
+    if (live.get_fermi_dirac_reference().enabled)
+    {
+        auto fd_ref = live.get_fermi_dirac_reference();
+        fd_ref.chemical_potential_ha = live.get_efermi();
+        live.set_fermi_dirac_reference(fd_ref);
+    }
     for (int spin = 0; spin < live.get_n_spins(); ++spin)
     {
         auto& eigenvalues = live.get_eigenvals()[spin];

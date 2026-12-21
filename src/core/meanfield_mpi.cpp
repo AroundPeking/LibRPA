@@ -53,6 +53,8 @@ SymmetryExpandedMeanField expand_symmetry_meanfield(const MeanField &source,
     SymmetryExpandedMeanField result{MeanField(spins, nk, bands, naos, components),
                                      std::vector<int>(nk, -1), std::vector<bool>(nk)};
     result.meanfield.get_efermi() = source.get_efermi();
+    if (source.get_fermi_dirac_reference().enabled)
+        result.meanfield.set_fermi_dirac_reference(source.get_fermi_dirac_reference());
     for (int ik = 0; ik < loaded; ++ik)
     {
         const auto &star = find_symmetry_kstar_for_ibz_kpoint(context, pbc.kfrac_list[ik]);

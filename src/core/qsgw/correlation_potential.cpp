@@ -136,7 +136,8 @@ void validate_contract(
 std::unique_ptr<AnalyCont> fit_element(const std::vector<cplxdb>& source_points,
                                        const std::vector<const Matz*>& source_matrices,
                                        const int row, const int column,
-                                       const CorrelationPotentialSettings& settings)
+                                       const CorrelationPotentialSettings& settings,
+                                       const double target_energy_offset_ha)
 {
     std::vector<cplxdb> source_data;
     source_data.reserve(source_matrices.size());
@@ -147,6 +148,39 @@ std::unique_ptr<AnalyCont> fit_element(const std::vector<cplxdb>& source_points,
 
     if (settings.resample_imagfreqs.empty())
     {
+        if (settings.is_fd_matsubara)
+        {
+            if (settings.anacon_method == LIBRPA_ANACON_PADE &&
+                settings.n_params_anacon < 0 &&
+                static_cast<int>(source_points.size()) >= 4)
+            {
+                return std::make_unique<AnalyContTwoPole>(source_points, source_data);
+            }
+            const double omega_cut = std::max(20.0, 10.0 * std::abs(target_energy_offset_ha));
+            const int n_data = static_cast<int>(source_points.size());
+            const int min_keep = std::min(
+                n_data, std::max(settings.n_params_anacon > 0 ? settings.n_params_anacon : 16, 16));
+            std::vector<cplxdb> window_xs;
+            std::vector<cplxdb> window_ys;
+            window_xs.reserve(n_data);
+            window_ys.reserve(n_data);
+            for (int i = 0; i < n_data; ++i)
+            {
+                if (std::abs(source_points[i].imag()) <= omega_cut ||
+                    static_cast<int>(window_xs.size()) < min_keep)
+                {
+                    window_xs.push_back(source_points[i]);
+                    window_ys.push_back(source_data[i]);
+                }
+            }
+            if (static_cast<int>(window_xs.size()) < n_data)
+            {
+                return make_analycont(settings.anacon_method, settings.n_params_anacon, window_xs,
+                                      window_ys, settings.anacon_ridge_lambda,
+                                      settings.anacon_ridge_den_weight,
+                                      settings.anacon_aaa_tolerance);
+            }
+        }
         return make_analycont(settings.anacon_method, settings.n_params_anacon, source_points,
                               source_data, settings.anacon_ridge_lambda,
                               settings.anacon_ridge_den_weight, settings.anacon_aaa_tolerance);
@@ -212,18 +246,25 @@ Matz build_qsgw_correlation_potential(
     for (int row = 0; row < dimension; ++row)
     {
         const double row_energy = meanfield.get_eigenvals()[spin](kpoint, row) - fermi_energy;
-        const auto diagonal_pade = fit_element(source_points, source_matrices, row, row, settings);
+        const auto diagonal_pade =
+            fit_element(source_points, source_matrices, row, row, settings, std::abs(row_energy));
         const cplxdb diagonal = evaluate_element(*diagonal_pade, row_energy);
         result(row, row) = 0.5 * (diagonal + std::conj(diagonal));
 
         for (int column = row + 1; column < dimension; ++column)
         {
+            const double column_energy =
+                meanfield.get_eigenvals()[spin](kpoint, column) - fermi_energy;
+            const double offdiag_offset =
+                settings.mode == CorrelationPotentialMode::ModeB
+                    ? 0.0
+                    : std::max(std::abs(row_energy), std::abs(column_energy));
             // Fit both ordered elements: Sigma(i omega) need not be Hermitian.
             // Reuse each fit only at the energies required by the static potential.
             const auto forward_pade =
-                fit_element(source_points, source_matrices, row, column, settings);
+                fit_element(source_points, source_matrices, row, column, settings, offdiag_offset);
             const auto reverse_pade =
-                fit_element(source_points, source_matrices, column, row, settings);
+                fit_element(source_points, source_matrices, column, row, settings, offdiag_offset);
             if (settings.mode == CorrelationPotentialMode::ModeB)
             {
                 result(row, column) = 0.5 * (evaluate_element(*forward_pade, 0.0) +
@@ -231,8 +272,6 @@ Matz build_qsgw_correlation_potential(
             }
             else
             {
-                const double column_energy =
-                    meanfield.get_eigenvals()[spin](kpoint, column) - fermi_energy;
                 const cplxdb at_row_energy =
                     0.5 * (evaluate_element(*forward_pade, row_energy) +
                            std::conj(evaluate_element(*reverse_pade, row_energy)));
