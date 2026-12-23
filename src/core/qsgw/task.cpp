@@ -938,6 +938,13 @@ void Task::run()
             broadcast_spin_k_matrix_map(current_band_hamiltonian, 0, dataset->comm_h);
             dataset->is_band_calc_done = true;
         }
+        if (dataset->mf.get_fermi_dirac_reference().enabled)
+        {
+            auto fd = dataset->mf.get_fermi_dirac_reference();
+            fd.chemical_potential_ha = dataset->mf.get_efermi();
+            dataset->mf.set_fermi_dirac_reference(fd);
+            if (compute_band) dataset->mf_band.set_fermi_dirac_reference(fd);
+        }
     }
 
     std::ostringstream qp_output;
