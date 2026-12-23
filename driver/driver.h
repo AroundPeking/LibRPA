@@ -124,6 +124,7 @@ struct DriverParams
 
     //! Optional complete complex ABACUS Hartree H(R) CSR reference.
     //! Relative paths are resolved from input_dir. No gauge shift is fitted.
+    //! File access as for g0w0_fn_hr.
     //! @par Default
     //! empty
     //! @par Status
@@ -311,6 +312,8 @@ struct DriverParams
     std::string option_velocity;
 
     //! Original DFT H(R) CSR for spin 0, relative to input_dir or absolute.
+    //! The root rank reads it in parallel: the file must be seekable, not a pipe,
+    //! and must not change during the read.
     //! @par Default
     //! empty
     //! @par Status
@@ -319,6 +322,7 @@ struct DriverParams
     std::string g0w0_fn_hr;
 
     //! Original DFT H(R) CSR for spin 1 in a collinear two-spin calculation.
+    //! File access as for g0w0_fn_hr.
     //! @par Default
     //! empty
     //! @par Status
@@ -327,6 +331,7 @@ struct DriverParams
     std::string g0w0_fn_hr_spin1;
 
     //! Dimensionless S(R) CSR with its original full real-space support.
+    //! File access as for g0w0_fn_hr.
     //! @par Default
     //! empty
     //! @par Status
@@ -335,6 +340,7 @@ struct DriverParams
     std::string g0w0_fn_sr;
 
     //! Three-component r(R) CSR with its original full real-space support.
+    //! File access as for g0w0_fn_hr.
     //! @par Default
     //! empty
     //! @par Status
@@ -650,6 +656,7 @@ struct DriverParams
 
     //! S(R) input for current_hr or HR export: native ABACUS CSR, dimensionless, with its
     //! full real-space support; path relative to input_dir or absolute.
+    //! File access as for g0w0_fn_hr.
     //! @par Default
     //! srs1_nao.csr
     //! @par Status
@@ -659,6 +666,7 @@ struct DriverParams
 
     //! Three-component r(R) input for current_hr or HR export: native ABACUS CSR in Bohr,
     //! with its full real-space support; path relative to input_dir or absolute.
+    //! File access as for g0w0_fn_hr.
     //! @par Default
     //! rr.csr
     //! @par Status
