@@ -6857,9 +6857,10 @@ void diele_func::rewrite_metallic_static_2d_wc(
     // Coulomb normalization maps the head coefficient with s^2, just as it
     // maps Wc_{00}; use the lambda-unit coefficient in every Schur quantity.
     const double pw_to_auxiliary_scale = get_strict_2d_pw_to_auxiliary_scale();
+    // All Schur ingredients (kappa1, static_intraband_chi0v_wing_, body, Lind) are in
+    // physical plane-wave units; pw_to_auxiliary_scale applies only to final auxiliary Wc.
     const double static_intraband_screening_wavevector_squared_lambda =
-        static_intraband_screening_wavevector_squared_ * pw_to_auxiliary_scale *
-        pw_to_auxiliary_scale;
+        static_intraband_screening_wavevector_squared_;
 
     auto desc_body = get_body_inv(epsilon_block, desc_nabf_nabf_opt);
     construct_L(ifreq, desc_body);
@@ -7102,8 +7103,7 @@ void diele_func::rewrite_metallic_static_2d_wc_at_q(
                   MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
 
     const double pw_to_auxiliary_scale = get_strict_2d_pw_to_auxiliary_scale();
-    const double kappa_lambda = static_intraband_screening_wavevector_squared_ *
-                                pw_to_auxiliary_scale * pw_to_auxiliary_scale;
+    const double kappa_lambda = static_intraband_screening_wavevector_squared_;
     std::complex<double> schur_qminus1 = kappa_lambda;
     for (int i = 0; i != nbody; ++i)
         schur_qminus1 -= std::conj(static_intraband_chi0v_wing_.at(as_size(i))) *
@@ -7652,10 +7652,10 @@ std::complex<double> diele_func::compute_rpa_trace_log_average(
             }
         }
 
-        const double pw_to_auxiliary_scale = get_strict_2d_pw_to_auxiliary_scale();
+        // RPA trace-log is basis-invariant; kappa1, static_intraband_chi0v_wing_, and
+        // regular head/body are all in physical plane-wave units (no pw_to_auxiliary_scale^2).
         const double static_intraband_screening_wavevector_squared_lambda =
-            static_intraband_screening_wavevector_squared_ * pw_to_auxiliary_scale *
-            pw_to_auxiliary_scale;
+            static_intraband_screening_wavevector_squared_;
         const std::complex<double> schur_qminus1 =
             static_intraband_screening_wavevector_squared_lambda - static_local_field;
         const double schur_scale = std::max(1.0, std::abs(schur_qminus1));
