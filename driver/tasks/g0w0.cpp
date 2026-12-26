@@ -71,8 +71,7 @@ static void prepare_g0w0_native_velocity(bool prepare_optical = true)
     auto input_path = [&](const std::string &filename)
     { return is_absolute_path(filename) ? filename : join_path(params.input_dir, filename); };
     // The root reads the AO operator CSR files. The other ranks wait here.
-    std::optional<global::ScopedTimer> timer;
-    timer.emplace("g0w0_native_operator_input", "Read native AO operators");
+    global::profiler.start("g0w0_native_operator_input", "Read native AO operators");
     collective_all_stage(
         comm, "G0W0 native operator input",
         [&]
@@ -112,7 +111,7 @@ static void prepare_g0w0_native_velocity(bool prepare_optical = true)
                 input.auxiliary_monopole_norm_squared = metadata.auxiliary_monopole_norm_squared;
             }
         });
-    timer.reset();
+    global::profiler.stop("g0w0_native_operator_input");
     driver::h.prepare_native_velocity(driver::opts, comm.is_root() ? &input : nullptr,
                                       prepare_optical);
 }
