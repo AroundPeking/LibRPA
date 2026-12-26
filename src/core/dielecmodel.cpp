@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -48,6 +49,152 @@
 
 namespace librpa_int
 {
+
+namespace
+{
+bool wing_gpu_enabled_by_env()
+{
+    const char *val = std::getenv("LIBRPA_WING_GPU");
+    if (!val || val[0] == '\0') return true;
+    if (std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 ||
+        std::strcmp(val, "FALSE") == 0 || std::strcmp(val, "off") == 0 ||
+        std::strcmp(val, "OFF") == 0 || std::strcmp(val, "no") == 0 ||
+        std::strcmp(val, "NO") == 0)
+        return false;
+    return true;
+}
+
+// Batched GPU contraction for the undistributed head/wing fast paths:
+//   T_wa = X_wa * W        (n_states x n_basis)
+//   M_wa += W^H * T_wa     (n_basis  x n_basis)
+// Uses LibDDLA's batched GEMM on the existing GPU handle; W is uploaded once
+// per (k, spin, spinor) and wa slices are chunked to stay within ~512 MiB VRAM.
+class WingDeviceContraction
+{
+    using Z = std::complex<double>;
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+    ddla::DdlaHandle_t handle_;
+    int n_states_;
+    int n_basis_;
+    int capacity_;
+    std::size_t n_ss_;
+    std::size_t n_sb_;
+    std::size_t n_bb_;
+    ddla::vector<Z> storage_;
+    ddla::vector<Z *> pointers_;
+    Z *d_W_;
+    Z *d_X_;
+    Z *d_T_;
+    Z *d_M_;
+
+    WingDeviceContraction(ddla::DdlaHandle_t h, int n_states, int n_basis, int capacity)
+        : handle_(h),
+          n_states_(n_states),
+          n_basis_(n_basis),
+          capacity_(capacity),
+          n_ss_(static_cast<std::size_t>(n_states) * static_cast<std::size_t>(n_states)),
+          n_sb_(static_cast<std::size_t>(n_states) * static_cast<std::size_t>(n_basis)),
+          n_bb_(static_cast<std::size_t>(n_basis) * static_cast<std::size_t>(n_basis)),
+          storage_(h),
+          pointers_(h)
+    {
+        ddla::DDLA_CHECK(ddla::ddlaSetDevice(handle_));
+        const std::size_t total =
+            n_sb_ + static_cast<std::size_t>(capacity_) * (n_ss_ + n_sb_ + n_bb_);
+        storage_.resize(total);
+        d_W_ = storage_.data();
+        d_X_ = d_W_ + n_sb_;
+        d_T_ = d_X_ + static_cast<std::size_t>(capacity_) * n_ss_;
+        d_M_ = d_T_ + static_cast<std::size_t>(capacity_) * n_sb_;
+
+        std::vector<Z *> addresses(static_cast<std::size_t>(4) * static_cast<std::size_t>(capacity_));
+        for (int k = 0; k < capacity_; ++k)
+        {
+            const auto kk = static_cast<std::size_t>(k);
+            addresses[kk] = d_W_;
+            addresses[kk + static_cast<std::size_t>(capacity_)] = d_X_ + kk * n_ss_;
+            addresses[kk + static_cast<std::size_t>(2) * static_cast<std::size_t>(capacity_)] =
+                d_T_ + kk * n_sb_;
+            addresses[kk + static_cast<std::size_t>(3) * static_cast<std::size_t>(capacity_)] =
+                d_M_ + kk * n_bb_;
+        }
+        pointers_.resize(addresses.size());
+        ddla::DDLA_CHECK(
+            ddla::ddlaMemcpy(handle_, pointers_.data(), addresses.data(),
+                             addresses.size() * sizeof(Z *)));
+        ddla::DDLA_CHECK(ddla::ddlaSynchronize(handle_));
+    }
+
+public:
+    static std::unique_ptr<WingDeviceContraction> create(const BlacsCtxtHandler &grid,
+                                                         int n_states, int n_basis, int n_wa)
+    {
+        if (!wing_gpu_enabled_by_env()) return {};
+        if (n_states <= 0 || n_basis <= 0 || n_wa <= 0) return {};
+        auto h = grid.ddla_handle;
+        if (!h || ddla::ddlaGetBackend(h) != ddla::DdlaBackend::GPU) return {};
+        const std::size_t n_ss =
+            static_cast<std::size_t>(n_states) * static_cast<std::size_t>(n_states);
+        const std::size_t n_sb =
+            static_cast<std::size_t>(n_states) * static_cast<std::size_t>(n_basis);
+        const std::size_t n_bb =
+            static_cast<std::size_t>(n_basis) * static_cast<std::size_t>(n_basis);
+        constexpr std::size_t kMaxBatchBytes = 512ULL * 1024ULL * 1024ULL;
+        const std::size_t per_wa_bytes = (n_ss + n_sb + n_bb) * sizeof(Z);
+        const int cap = std::max(
+            1, std::min(n_wa, static_cast<int>(kMaxBatchBytes / std::max<std::size_t>(per_wa_bytes, 1))));
+        return std::unique_ptr<WingDeviceContraction>(
+            new WingDeviceContraction(h, n_states, n_basis, cap));
+    }
+
+    void run(const Z *W_host, const Z *X_all_host, Z *M_plus_host, int n_wa_total, bool accumulate)
+    {
+        if (n_wa_total <= 0) return;
+        ddla::DDLA_CHECK(ddla::ddlaSetDevice(handle_));
+        ddla::DDLA_CHECK(ddla::ddlaMemcpy(handle_, d_W_, W_host, n_sb_ * sizeof(Z)));
+        auto **p_W = pointers_.data();
+        auto **p_X = p_W + capacity_;
+        auto **p_T = p_X + capacity_;
+        auto **p_M = p_T + capacity_;
+        const Z one{1.0, 0.0};
+        const Z zero{0.0, 0.0};
+        const Z beta = accumulate ? one : zero;
+        for (int wa0 = 0; wa0 < n_wa_total; wa0 += capacity_)
+        {
+            const int count = std::min(capacity_, n_wa_total - wa0);
+            const auto off_x = static_cast<std::size_t>(wa0) * n_ss_;
+            const auto off_m = static_cast<std::size_t>(wa0) * n_bb_;
+            ddla::DDLA_CHECK(ddla::ddlaMemcpy(
+                handle_, d_X_, X_all_host + off_x,
+                static_cast<std::size_t>(count) * n_ss_ * sizeof(Z)));
+            if (accumulate)
+            {
+                ddla::DDLA_CHECK(ddla::ddlaMemcpy(
+                    handle_, d_M_, M_plus_host + off_m,
+                    static_cast<std::size_t>(count) * n_bb_ * sizeof(Z)));
+            }
+            // Row-major T = X * W  <==>  Col-major T^T = W^T * X^T
+            ddla::gemmBatched<Z>(handle_, 'N', 'N', n_basis_, n_states_, n_states_,
+                                 one, p_W, n_basis_, p_X, n_states_, zero, p_T, n_basis_, count);
+            // Row-major M = beta*M + W^H * T  <==>  Col-major M^T = beta*M^T + T^T * (W^T)^H
+            ddla::gemmBatched<Z>(handle_, 'N', 'C', n_basis_, n_basis_, n_states_,
+                                 one, p_T, n_basis_, p_W, n_basis_, beta, p_M, n_basis_, count);
+            ddla::DDLA_CHECK(ddla::ddlaMemcpy(
+                handle_, M_plus_host + off_m, d_M_,
+                static_cast<std::size_t>(count) * n_bb_ * sizeof(Z)));
+            ddla::DDLA_CHECK(ddla::ddlaSynchronize(handle_));
+        }
+    }
+#else
+public:
+    static std::unique_ptr<WingDeviceContraction> create(const BlacsCtxtHandler &, int, int, int)
+    {
+        return {};
+    }
+    void run(const Z *, const Z *, Z *, int, bool) { throw std::logic_error("No GPU backend"); }
+#endif
+};
+}  // namespace
 
 using RI::Tensor;
 using RI::Communicate_Tensors_Map_Judge::comm_map2;
@@ -3307,6 +3454,7 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
         const std::size_t n_ss = as_size(n_states) * as_size(n_states);
         const std::size_t n_bb = as_size(n_basis) * as_size(n_basis);
 
+        auto gpu_wing = WingDeviceContraction::create(wing_blacs_h, n_states, n_basis, n_wa_total);
         for (const int ik : kpoints_local)
         {
             const auto &k_bz = kfrac_band[ik];
@@ -3432,23 +3580,31 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                             "full-BZ fast head/wing rotation requires every rank to own every "
                             "wave function");
                     const std::complex<double> *W_ptr = wfc->c;
-#pragma omp parallel for schedule(static)
-                    for (int wa = 0; wa < n_wa_total; ++wa)
+                    if (gpu_wing)
                     {
-                        std::vector<std::complex<double>> T(
-                            as_size(n_states) * as_size(n_basis), {0.0, 0.0});
-                        const auto *X_wa = X_all.data() + as_size(wa) * n_ss;
-                        auto *M_wa = M_plus.data() + as_size(wa) * n_bb;
-                        LapackConnector::gemm('N', 'N', n_states, n_basis, n_states,
-                                              std::complex<double>{1.0, 0.0},
-                                              X_wa, n_states, W_ptr, n_basis,
-                                              std::complex<double>{0.0, 0.0},
-                                              T.data(), n_basis);
-                        LapackConnector::gemm('C', 'N', n_basis, n_basis, n_states,
-                                              std::complex<double>{1.0, 0.0},
-                                              W_ptr, n_basis, T.data(), n_basis,
-                                              std::complex<double>{1.0, 0.0},
-                                              M_wa, n_basis);
+                        const bool accumulate = !(isp == 0 && is1 == 0);
+                        gpu_wing->run(W_ptr, X_all.data(), M_plus.data(), n_wa_total, accumulate);
+                    }
+                    else
+                    {
+#pragma omp parallel for schedule(static)
+                        for (int wa = 0; wa < n_wa_total; ++wa)
+                        {
+                            std::vector<std::complex<double>> T(
+                                as_size(n_states) * as_size(n_basis), {0.0, 0.0});
+                            const auto *X_wa = X_all.data() + as_size(wa) * n_ss;
+                            auto *M_wa = M_plus.data() + as_size(wa) * n_bb;
+                            LapackConnector::gemm('N', 'N', n_states, n_basis, n_states,
+                                                  std::complex<double>{1.0, 0.0},
+                                                  X_wa, n_states, W_ptr, n_basis,
+                                                  std::complex<double>{0.0, 0.0},
+                                                  T.data(), n_basis);
+                            LapackConnector::gemm('C', 'N', n_basis, n_basis, n_states,
+                                                  std::complex<double>{1.0, 0.0},
+                                                  W_ptr, n_basis, T.data(), n_basis,
+                                                  std::complex<double>{1.0, 0.0},
+                                                  M_wa, n_basis);
+                        }
                     }
                 }
             }
@@ -3867,6 +4023,7 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
 
         std::vector<std::complex<double>> X_all(as_size(n_wa) * as_size(n_states) * as_size(n_states));
         std::vector<std::complex<double>> M_plus(as_size(n_wa) * as_size(n_basis) * as_size(n_basis));
+        auto gpu_wing = WingDeviceContraction::create(wing_blacs_h, n_states, n_basis, n_wa);
 
         for (const int ik_ibz : kpoints_local)
         {
@@ -4036,23 +4193,31 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
                     {
                         const ComplexMatrix *wfc = wfc_bz_ptrs[isp][is1];
                         const std::complex<double> *W_ptr = wfc->c;
-#pragma omp parallel for schedule(static)
-                        for (int wa = 0; wa < n_wa; ++wa)
+                        if (gpu_wing)
                         {
-                            std::vector<std::complex<double>> T(
-                                as_size(n_states) * as_size(n_basis), {0.0, 0.0});
-                            const auto *X_wa = X_all.data() + as_size(wa) * n_ss;
-                            auto *M_wa = M_plus.data() + as_size(wa) * n_bb;
-                            LapackConnector::gemm('N', 'N', n_states, n_basis, n_states,
-                                                  std::complex<double>{1.0, 0.0},
-                                                  X_wa, n_states, W_ptr, n_basis,
-                                                  std::complex<double>{0.0, 0.0},
-                                                  T.data(), n_basis);
-                            LapackConnector::gemm('C', 'N', n_basis, n_basis, n_states,
-                                                  std::complex<double>{1.0, 0.0},
-                                                  W_ptr, n_basis, T.data(), n_basis,
-                                                  std::complex<double>{1.0, 0.0},
-                                                  M_wa, n_basis);
+                            const bool accumulate = !(isp == 0 && is1 == 0);
+                            gpu_wing->run(W_ptr, X_all.data(), M_plus.data(), n_wa, accumulate);
+                        }
+                        else
+                        {
+#pragma omp parallel for schedule(static)
+                            for (int wa = 0; wa < n_wa; ++wa)
+                            {
+                                std::vector<std::complex<double>> T(
+                                    as_size(n_states) * as_size(n_basis), {0.0, 0.0});
+                                const auto *X_wa = X_all.data() + as_size(wa) * n_ss;
+                                auto *M_wa = M_plus.data() + as_size(wa) * n_bb;
+                                LapackConnector::gemm('N', 'N', n_states, n_basis, n_states,
+                                                      std::complex<double>{1.0, 0.0},
+                                                      X_wa, n_states, W_ptr, n_basis,
+                                                      std::complex<double>{0.0, 0.0},
+                                                      T.data(), n_basis);
+                                LapackConnector::gemm('C', 'N', n_basis, n_basis, n_states,
+                                                      std::complex<double>{1.0, 0.0},
+                                                      W_ptr, n_basis, T.data(), n_basis,
+                                                      std::complex<double>{1.0, 0.0},
+                                                      M_wa, n_basis);
+                            }
                         }
                     }
                 }
