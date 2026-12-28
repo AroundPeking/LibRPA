@@ -1008,6 +1008,67 @@ void test_restore_ap_map_scheduler(const std::vector<size_t> &nbs, MAJOR major, 
 }
 
 template <typename T>
+void test_restore_ap_map_scheduler_batch(const std::vector<size_t> &nbs, MAJOR major, int n_mats = 7)
+{
+    blacs_ctxt_h.set_square_grid(true, librpa_int::CTXT_LAYOUT::R);
+    const auto &nprocs = blacs_ctxt_h.nprocs;
+    assert(blacs_ctxt_h.nprows == blacs_ctxt_h.npcols);
+
+    librpa_int::AtomicBasis ab(nbs);
+    const auto m = ab.nb_total;
+    const auto n = m;
+    ArrayDesc ad(blacs_ctxt_h);
+    ad.init_1b1p(m, n, 0, 0);
+    assert(ad.initialized());
+
+    const auto &pairs = generate_atom_pair_from_nat(ab.n_atoms, true);
+    std::unordered_map<int, std::set<atpair_t>> IJs;
+    for (size_t i = 0; i < pairs.size(); i++)
+        IJs[i % nprocs].insert(pairs[i]);
+
+    IndexScheduler sched;
+    sched.init(IJs, ab, ab, ad, major == MAJOR::ROW);
+
+    std::vector<matrix_m<T>> globals(n_mats);
+    std::vector<matrix_m<T>> locals(n_mats);
+    std::vector<const matrix_m<T> *> local_ptrs(n_mats);
+    for (int r = 0; r < n_mats; ++r)
+    {
+        globals[r].resize(m, n, major);
+        if (myid_global == 0)
+            globals[r].randomize(0, 1, false, false);
+        MPI_Bcast(globals[r].ptr(), m * n, mpi_datatype<T>::value, 0, ad.comm());
+        locals[r] = get_local_mat<T>(globals[r], ad);
+        local_ptrs[r] = &locals[r];
+    }
+
+    for (const std::size_t max_bytes : {std::size_t(64ULL << 20), std::size_t(64)})
+    {
+        std::vector<ap_p_map<matrix_m<T>>> batch_maps;
+        fill_ap_maps_batch_from_blacs_dist_scheduler<T>(
+            batch_maps, local_ptrs, sched, ab, ab, ad, max_bytes);
+
+        assert(static_cast<int>(batch_maps.size()) == n_mats);
+        for (int r = 0; r < n_mats; ++r)
+        {
+            const auto single_map =
+                get_ap_map_from_blacs_dist_scheduler(locals[r], sched, ab, ab, ad);
+            assert(batch_maps[r].size() == single_map.size());
+            for (const auto &kv : single_map)
+            {
+                assert(batch_maps[r].count(kv.first));
+                const auto &mat_b = batch_maps[r].at(kv.first);
+                const auto &mat_s = kv.second;
+                assert(mat_b.size() == mat_s.size());
+                assert(fequal_array(mat_b.size(), mat_b.ptr(), mat_s.ptr(), false));
+            }
+        }
+    }
+
+    blacs_ctxt_h.exit();
+}
+
+template <typename T>
 void test_restore_local_mat_sy(const std::vector<size_t> &nbs, MAJOR major)
 {
     blacs_ctxt_h.set_square_grid(true, librpa_int::CTXT_LAYOUT::R);
@@ -1159,6 +1220,10 @@ int main (int argc, char *argv[])
     test_restore_ap_map_scheduler<complex<double>>(std::vector<size_t>(50, 20), MAJOR::ROW);
     test_restore_local_mat_scheduler<complex<double>>({418, 643}, MAJOR::COL);
     test_restore_ap_map_scheduler<double>({200, 150, 401, 300}, MAJOR::COL);
+    test_restore_ap_map_scheduler_batch<double>({4, 3, 5}, MAJOR::ROW);
+    test_restore_ap_map_scheduler_batch<double>({4, 3, 5}, MAJOR::COL);
+    test_restore_ap_map_scheduler_batch<complex<double>>({4, 3, 5}, MAJOR::ROW);
+    test_restore_ap_map_scheduler_batch<complex<double>>({4, 3, 5}, MAJOR::COL);
 
     test_restore_local_mat_sy<double>({1}, MAJOR::COL);
     test_restore_local_mat_sy<double>({2}, MAJOR::ROW);

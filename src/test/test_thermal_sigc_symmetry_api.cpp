@@ -2,10 +2,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
+#include <string>
 
+#include "../api/dataset_helper.h"
 #include "../api/instance_manager.h"
+#include "../core/meanfield_mpi.h"
 #include "librpa.hpp"
 
 namespace
@@ -13,8 +18,31 @@ namespace
 using namespace librpa_int;
 using Z = std::complex<double>;
 
-std::vector<Z> run(int symmetry_flags, int nk, bool ibz_input = false,
-                  bool irreducible_outputs = false)
+struct ScopedEnvVar
+{
+    std::string key;
+    bool had_prev = false;
+    std::string prev;
+    ScopedEnvVar(const char *k, const char *v) : key(k)
+    {
+        if (const char *old = std::getenv(k))
+        {
+            had_prev = true;
+            prev = old;
+        }
+        setenv(k, v, 1);
+    }
+    ~ScopedEnvVar()
+    {
+        if (had_prev) setenv(key.c_str(), prev.c_str(), 1);
+        else unsetenv(key.c_str());
+    }
+};
+
+std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = false,
+                  bool irreducible_outputs = false,
+                  LibrpaParallelRouting routing = LIBRPA_ROUTING_LIBRI,
+                  bool break_tr_complex = false)
 {
     librpa::Handler h(MPI_COMM_WORLD);
     const auto ds = api::get_dataset_instance(h);
@@ -67,6 +95,141 @@ std::vector<Z> run(int symmetry_flags, int nk, bool ibz_input = false,
     h.set_wg_ekb_efermi(1, n_loaded_kpoints, 2, occupations.data(), energies.data(), MU);
     h.set_fermi_dirac_reference(1 / BETA, MU, 2, 1e-12);
     const double a = 1 / std::sqrt(2.0);
+    const Z orbitals_real[]{a, a, -a, a};
+    const Z phase = std::polar(1.0, 0.43);
+    const Z orbitals_cplx[]{a, a * phase, -a * std::conj(phase), a};
+    for (int ik = 0; ik < n_loaded_kpoints; ++ik)
+        h.set_wfc_packed(0, ik, 2, 2, break_tr_complex ? orbitals_cplx : orbitals_real);
+    int rank;
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    if (rank == 0)
+    {
+        const int r[]{0, 0, 0};
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j)
+            {
+                const double c = i == j ? 0.2 : 0.035;
+                h.set_lri_coeff(LIBRPA_ROUTING_LIBRI, i, j, 1, 1, 1, r, &c);
+                if (j < i) continue;
+                const Z full = i == j ? 0.7 : 0.08;
+                const Z cut = i == j ? 0.5 : 0.04;
+                for (int ik = 0; ik < n_loaded_kpoints; ++ik)
+                {
+                    const double scale =
+                        1 + 0.2 * std::cos(2 * pi * loaded_full_indices[ik] / nk);
+                    const Z v = full * scale, vc = cut * scale;
+                    h.set_aux_bare_coulomb_k_atom_pair_packed(ik, i, j, 1, 1, &v, 0);
+                    h.set_aux_cut_coulomb_k_atom_pair_packed(ik, i, j, 1, 1, &vc, 0);
+                }
+            }
+    }
+    const std::vector<double> times{1, 3, 5, 7}, weights(4, 2);
+    const std::vector<int> bosons{0, 1, -1, 2, -2}, fermions{0, -1, 1, -2, 2, -3, 3, -4};
+    const auto transform =
+        ThermalGWTransform::from_quadrature(BETA, times, weights, bosons, fermions);
+    const auto b = transform.copy_bosonic_frequency_to_time();
+    const auto f = transform.copy_fermionic_time_to_frequency();
+    std::vector<double> br(b.size), bi(b.size), fr(f.size), fi(f.size);
+    for (int i = 0; i < b.size; ++i)
+    {
+        br[i] = b.c[i].real();
+        bi[i] = b.c[i].imag();
+    }
+    for (int i = 0; i < f.size; ++i)
+    {
+        fr[i] = f.c[i].real();
+        fi[i] = f.c[i].imag();
+    }
+    h.set_external_thermal_gw_grid(BETA, 1, 2, 3, 1e-10, 4, 5, 8, times.data(), bosons.data(),
+                                   fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
+    librpa::Options opts;
+    opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    opts.parallel_routing = routing;
+    opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
+    opts.nfreq = 3;
+    opts.ntau = 4;
+    opts.use_symmetry_exx = symmetry_flags & 1 ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    opts.use_symmetry_rpa = symmetry_flags & 2 ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    opts.use_symmetry_gw = symmetry_flags & 4 ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
+    opts.use_shrink_abfs = opts.use_shrink_chi = LIBRPA_SWITCH_OFF;
+    opts.replace_w_head = LIBRPA_SWITCH_OFF;
+    opts.use_fullcoul_eps = LIBRPA_SWITCH_ON;
+    opts.use_fullcoul_wc = opts.use_fullcoul_exx = LIBRPA_SWITCH_OFF;
+    opts.libri_chi0_threshold_C = opts.libri_chi0_threshold_G = 0;
+    opts.libri_g0w0_threshold_C = opts.libri_g0w0_threshold_G = opts.libri_g0w0_threshold_Wc = 0;
+    opts.libri_exx_threshold_C = opts.libri_exx_threshold_D = opts.libri_exx_threshold_V = 0;
+    h.build_g0w0_sigma(opts);
+    if (nk == 3 && (symmetry_flags & 2) && ds->p_chi0->qpoint_view().representatives.size() != 2)
+        throw std::runtime_error("q symmetry test did not reduce three q points to two");
+    ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h, device);
+    std::vector<int> iks;
+    if (irreducible_outputs && nk == 3)
+        iks = {0, 1};
+    else
+        for (int ik = 0; ik < n_loaded_kpoints; ++ik) iks.push_back(ik);
+    std::vector<Z> result;
+    if (rank == 0)
+        for (const int ik : iks)
+            for (const auto &[frequency, diagonal] : ds->p_g0w0->sigc_diag_is_ik_f_KS.at(0).at(ik))
+                result.insert(result.end(), diagonal.begin(), diagonal.end());
+    opts.n_params_anacon = 4;
+    opts.option_qpe_solver = 2;
+    const auto exx = h.get_exx_pot_kgrid(opts, 1, iks, 0, 2);
+    const auto qp = h.get_g0w0_qpe_kgrid(
+        opts, 1, iks, 0, 2, std::vector<double>(2 * iks.size(), 0), exx);
+    if (rank == 0)
+    {
+        for (double energy : exx) result.push_back(energy);
+        for (double energy : qp.eqp) result.push_back(energy);
+    }
+    return result;
+}
+
+#ifdef LIBRPA_USE_LIBGDLA
+std::vector<double> run_qsgw(bool device, int symmetry_flags, bool ibz_input,
+                             LibrpaParallelRouting routing)
+{
+    librpa::Handler h(MPI_COMM_WORLD);
+    const auto ds = api::get_dataset_instance(h);
+    const double lattice[]{4, 0, 0, 0, 5, 0, 0, 0, 6};
+    const double pi = std::acos(-1.0);
+    const double reciprocal[]{2 * pi / 4, 0, 0, 0, 2 * pi / 5, 0, 0, 0, 2 * pi / 6};
+    h.set_latvec_and_G(lattice, reciprocal);
+    h.set_atoms({0, 0}, {1, 0, 0, 3, 0, 0});
+    h.set_ao_basis_wfc({1, 1}, {{0}, {0}});
+    h.set_ao_basis_aux({1, 1}, {{0}, {0}});
+    h.set_basis_convention(-1, 0, LIBRPA_ANGULAR_ORDER_NATURAL, LIBRPA_RSH_COEFF_1_M,
+                           LIBRPA_RSH_COEFF_1_M);
+    const int rotations[]{1, 0, 0, 0, 1, 0, 0, 0, 1, -1, 0, 0, 0, -1, 0, 0, 0, -1};
+    const double translations[]{0, 0, 0, 1, 0, 0};
+    h.set_symmetry_operations(2, 1, rotations, translations);
+    constexpr int nk = 3;
+    const std::vector<int> loaded_full_indices = ibz_input ? std::vector<int>{0, 1}
+                                                           : std::vector<int>{0, 1, 2};
+    const int n_loaded_kpoints = static_cast<int>(loaded_full_indices.size());
+    std::vector<double> kpoints, energies, occupations, kweights;
+    constexpr double BETA = 8, MU = 0.1;
+    for (const int ik_full : loaded_full_indices)
+    {
+        kpoints.insert(kpoints.end(), {2 * pi * ik_full / (4 * nk), 0, 0});
+        const double weight = 1.0 / nk;
+        kweights.push_back(ibz_input && ik_full == 1 ? 2 * weight : weight);
+        const double occ_scale = ibz_input ? n_loaded_kpoints * kweights.back() : 1.0;
+        for (double e : {-0.2, 0.4})
+        {
+            energies.push_back(e + 0.03 * std::cos(2 * pi * ik_full / nk));
+            occupations.push_back(occ_scale * 2.0 / (1 + std::exp(BETA * (energies.back() - MU))));
+        }
+    }
+    if (ibz_input)
+        h.set_kgrids_kvec(nk, 1, 1, kpoints, kweights);
+    else
+        h.set_kgrids_kvec(nk, 1, 1, kpoints);
+    h.set_scf_dimension(1, n_loaded_kpoints, 2, 2);
+    h.set_wg_ekb_efermi(1, n_loaded_kpoints, 2, occupations.data(), energies.data(), MU);
+    h.set_fermi_dirac_reference(1 / BETA, MU, 2, 1e-12);
+    const double a = 1 / std::sqrt(2.0);
     const Z orbitals[]{a, a, -a, a};
     for (int ik = 0; ik < n_loaded_kpoints; ++ik) h.set_wfc_packed(0, ik, 2, 2, orbitals);
     int rank;
@@ -112,7 +275,12 @@ std::vector<Z> run(int symmetry_flags, int nk, bool ibz_input = false,
     h.set_external_thermal_gw_grid(BETA, 1, 2, 3, 1e-10, 4, 5, 8, times.data(), bosons.data(),
                                    fermions.data(), br.data(), bi.data(), fr.data(), fi.data());
     librpa::Options opts;
-    opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+    opts.set_output_dir(".");
+    opts.output_gw_sigc_mat_kf = LIBRPA_SWITCH_OFF;
+    opts.output_gw_sigc_mat_rf = LIBRPA_SWITCH_OFF;
+    opts.output_gw_sigc_mat_rt = LIBRPA_SWITCH_OFF;
+    opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+    opts.parallel_routing = routing;
     opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
     opts.nfreq = 3;
     opts.ntau = 4;
@@ -127,32 +295,48 @@ std::vector<Z> run(int symmetry_flags, int nk, bool ibz_input = false,
     opts.libri_chi0_threshold_C = opts.libri_chi0_threshold_G = 0;
     opts.libri_g0w0_threshold_C = opts.libri_g0w0_threshold_G = opts.libri_g0w0_threshold_Wc = 0;
     opts.libri_exx_threshold_C = opts.libri_exx_threshold_D = opts.libri_exx_threshold_V = 0;
-    h.build_g0w0_sigma(opts);
-    if (nk == 3 && (symmetry_flags & 2) && ds->p_chi0->qpoint_view().representatives.size() != 2)
-        throw std::runtime_error("q symmetry test did not reduce three q points to two");
-    ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h);
-    std::vector<int> iks;
-    if (irreducible_outputs && nk == 3)
-        iks = {0, 1};
-    else
-        for (int ik = 0; ik < n_loaded_kpoints; ++ik) iks.push_back(ik);
-    std::vector<Z> result;
-    if (rank == 0)
-        for (const int ik : iks)
-            for (const auto &[frequency, diagonal] : ds->p_g0w0->sigc_diag_is_ik_f_KS.at(0).at(ik))
-                result.insert(result.end(), diagonal.begin(), diagonal.end());
     opts.n_params_anacon = 4;
     opts.option_qpe_solver = 2;
-    const auto exx = h.get_exx_pot_kgrid(opts, 1, iks, 0, 2);
-    const auto qp = h.get_g0w0_qpe_kgrid(
-        opts, 1, iks, 0, 2, std::vector<double>(2 * iks.size(), 0), exx);
+
+    LibrpaQsgwControls controls;
+    librpa_init_qsgw_controls(&controls);
+    controls.min_iterations = 2;
+    controls.max_iterations = 2;
+    controls.mixer = "none";
+    controls.velocity_mode = "reference";
+    controls.restart_file = "none";
+    controls.checkpoint_file = "none";
+    controls.output_matrices = 0;
+    controls.output_qp = 0;
+    controls.export_hamiltonian = 0;
+    controls.expand_ibz = 0;
+    controls.update_hartree = 0;
+    controls.hartree_inner = 0;
+
+    auto task = h.create_qsgw_task(opts, controls);
+    librpa_prepare_qsgw_task(task.get());
+    const std::vector<double> zero_vxc(8, 0.0);
+    std::vector<LibrpaQsgwMatrix> vxc_mats;
+    vxc_mats.reserve(static_cast<std::size_t>(n_loaded_kpoints));
+    for (int ik = 0; ik < n_loaded_kpoints; ++ik)
+        vxc_mats.push_back({0, ik, 2, 1, zero_vxc.data()});
+    LibrpaQsgwInput qin{};
+    qin.n_vxc = static_cast<int>(vxc_mats.size());
+    qin.vxc = vxc_mats.data();
+    librpa_set_qsgw_input(task.get(), &qin);
+    librpa_run_qsgw_task(task.get());
+
+    std::vector<double> state;
     if (rank == 0)
     {
-        for (double energy : exx) result.push_back(energy);
-        for (double energy : qp.eqp) result.push_back(energy);
+        const auto &ekb = ds->mf.get_eigenvals().at(0);
+        for (int ik = 0; ik < ekb.nr; ++ik)
+            for (int ib = 0; ib < ekb.nc; ++ib) state.push_back(ekb(ik, ib));
+        state.push_back(ds->mf.get_efermi());
     }
-    return result;
+    return state;
 }
+#endif
 }  // namespace
 
 int main(int argc, char **argv)
@@ -161,14 +345,17 @@ int main(int argc, char **argv)
     MPI_Init_thread(&argc, &argv, MPI_THREAD_MULTIPLE, &provided);
     int rank, status = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    bool device = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::string(argv[i]) == "--device") device = true;
     try
     {
         for (int nk : {1, 3})
         {
-            const auto full = run(0, nk);
+            const auto full = run(device, 0, nk);
             for (int flags : {1, 2, 4, 3, 7})
             {
-                const auto reduced = run(flags, nk);
+                const auto reduced = run(device, flags, nk);
                 double error = 0, qp_error = 0, exx_error = 0, magnitude = 0;
                 if (rank == 0)
                 {
@@ -197,8 +384,8 @@ int main(int argc, char **argv)
                 }
             }
         }
-        const auto full = run(0, 3, false, true);
-        const auto ibz = run(7, 3, true, true);
+        const auto full = run(device, 0, 3, false, true);
+        const auto ibz = run(device, 7, 3, true, true);
         double sigma_error = 0, exx_error = 0, qp_error = 0;
         if (rank == 0)
         {
@@ -223,6 +410,575 @@ int main(int argc, char **argv)
                     std::cout << "THERMAL_SIGC_IBZ_VALUE i=" << i << " full=" << full[i]
                               << " ibz=" << ibz[i] << '\n';
         }
+        // Differential parity: real/KMS fast paths vs explicit complex/unfolded baseline
+        // on both real TR-symmetric and broken-TR complex wavefunctions.
+        for (bool broken_tr : {false, true})
+        {
+            const int flags = broken_tr ? 0 : 7;
+            const auto opt_res =
+                run(device, flags, 3, false, false, LIBRPA_ROUTING_LIBRI, broken_tr);
+            std::vector<Z> ref_res;
+            {
+                ScopedEnvVar g1("LIBRPA_THERMAL_REAL_TENSOR", "0");
+                ScopedEnvVar g2("LIBRPA_THERMAL_KMS_FOLD", "0");
+                ref_res = run(device, flags, 3, false, false, LIBRPA_ROUTING_LIBRI, broken_tr);
+            }
+            if (rank == 0)
+            {
+                double diff = 0.0;
+                if (opt_res.size() != ref_res.size() || opt_res.empty()) status = 1;
+                if (!status)
+                    for (std::size_t i = 0; i < opt_res.size(); ++i)
+                        diff = std::max(diff, std::abs(opt_res[i] - ref_res[i]));
+                if (diff > 1e-10) status = 1;
+                std::cout << "THERMAL_OPT_PARITY broken_tr=" << broken_tr
+                          << " device=" << device << " max_diff=" << diff << '\n';
+            }
+        }
+        // Three-orbital Gamma-point unitary-Fourier complex scalar Hamiltonian:
+        // endpoint/midpoint probes see tiny Im G while tau=1 has large Im G.
+        // Exact spectral-projector certification must reject real tensors and match
+        // explicit complex/unfolded evaluation to machine precision.
+        {
+            auto run_three_orbital = [&](bool force_complex_unfolded, bool *certified_real_out)
+            {
+                std::optional<ScopedEnvVar> g1, g2;
+                if (force_complex_unfolded)
+                {
+                    g1.emplace("LIBRPA_THERMAL_REAL_TENSOR", "0");
+                    g2.emplace("LIBRPA_THERMAL_KMS_FOLD", "0");
+                }
+                librpa::Handler h(MPI_COMM_WORLD);
+                const auto ds = api::get_dataset_instance(h);
+                const double lattice[]{5, 0, 0, 0, 6, 0, 0, 0, 7};
+                const double pi = std::acos(-1.0);
+                const double reciprocal[]{2 * pi / 5, 0, 0, 0, 2 * pi / 6, 0, 0, 0, 2 * pi / 7};
+                h.set_latvec_and_G(lattice, reciprocal);
+                h.set_atoms({0}, {0, 0, 0});
+                h.set_ao_basis_wfc({3}, {{0, 0, 0}});
+                h.set_ao_basis_aux({3}, {{0, 0, 0}});
+                h.set_kgrids_kvec(1, 1, 1, {0, 0, 0});
+                constexpr double BETA = 100.0, MU = 0.0;
+                const double energies[]{-0.2, 1.0, 2.0};
+                double occupations[3];
+                for (int i = 0; i < 3; ++i)
+                    occupations[i] = 2.0 / (1.0 + std::exp(BETA * (energies[i] - MU)));
+                h.set_scf_dimension(1, 1, 3, 3);
+                h.set_wg_ekb_efermi(1, 1, 3, occupations, energies, MU);
+                h.set_fermi_dirac_reference(1.0 / BETA, MU, 2.0, 1e-12);
+                const double inv_s3 = 1.0 / std::sqrt(3.0);
+                Z wfc[9];
+                for (int b = 0; b < 3; ++b)
+                    for (int a = 0; a < 3; ++a)
+                        wfc[b * 3 + a] = inv_s3 * std::polar(1.0, 2.0 * pi * a * b / 3.0);
+                h.set_wfc_packed(0, 0, 3, 3, wfc);
+                if (rank == 0)
+                {
+                    const int r[]{0, 0, 0};
+                    double cs[27]{};
+                    for (int mu = 0; mu < 3; ++mu)
+                        for (int i = 0; i < 3; ++i)
+                            for (int j = 0; j < 3; ++j)
+                                cs[(mu * 3 + i) * 3 + j] =
+                                    (mu == i && i == j)
+                                        ? 0.35
+                                        : (i == j ? 0.04 : 0.07 * (1 + ((mu + i + j) % 2)));
+                    h.set_lri_coeff(LIBRPA_ROUTING_LIBRI, 0, 0, 3, 3, 3, r, cs);
+                    Z vfull[9]{}, vcut[9]{};
+                    for (int a = 0; a < 3; ++a)
+                        for (int b = 0; b < 3; ++b)
+                        {
+                            vfull[a * 3 + b] = a == b ? 0.8 : 0.06;
+                            vcut[a * 3 + b] = a == b ? 0.55 : 0.03;
+                        }
+                    h.set_aux_bare_coulomb_k_atom_pair_packed(0, 0, 0, 3, 3, vfull, 0);
+                    h.set_aux_cut_coulomb_k_atom_pair_packed(0, 0, 0, 3, 3, vcut, 0);
+                }
+                const std::vector<double> times{1.0e-12, 1.0, 50.0, 99.0, 100.0 - 1.0e-12};
+                const std::vector<double> weights{0.5, 25.0, 49.0, 25.0, 0.5};
+                const std::vector<int> bosons{0, 1, -1, 2, -2};
+                const std::vector<int> fermions{0, -1, 1, -2, 2, -3};
+                const auto transform =
+                    ThermalGWTransform::from_quadrature(BETA, times, weights, bosons, fermions);
+                if (certified_real_out)
+                {
+                    std::vector<double> all_taus;
+                    for (double t : times)
+                    {
+                        all_taus.push_back(t);
+                        all_taus.push_back(-t);
+                    }
+                    *certified_real_out = thermal_gf_all_times_are_real(
+                        ds->comm_h, ds->mf, ds->pbc, ds->symmetry_context, false,
+                        ds->basis_wfc, ds->pbc.kfrac_list, all_taus);
+                }
+                const auto b = transform.copy_bosonic_frequency_to_time();
+                const auto f = transform.copy_fermionic_time_to_frequency();
+                std::vector<double> br(b.size), bi(b.size), fr(f.size), fi(f.size);
+                for (int i = 0; i < b.size; ++i) { br[i] = b.c[i].real(); bi[i] = b.c[i].imag(); }
+                for (int i = 0; i < f.size; ++i) { fr[i] = f.c[i].real(); fi[i] = f.c[i].imag(); }
+                h.set_external_thermal_gw_grid(BETA, 3.0, 4.0, 7.0, 1e-10, 5, 5, 6, times.data(),
+                                               bosons.data(), fermions.data(), br.data(), bi.data(),
+                                               fr.data(), fi.data());
+                librpa::Options opts;
+                opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+                opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+                opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
+                opts.nfreq = 3;
+                opts.ntau = 5;
+                opts.use_symmetry_exx = opts.use_symmetry_rpa = opts.use_symmetry_gw =
+                    LIBRPA_SWITCH_OFF;
+                opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
+                opts.use_shrink_abfs = opts.use_shrink_chi = LIBRPA_SWITCH_OFF;
+                opts.replace_w_head = LIBRPA_SWITCH_OFF;
+                opts.use_fullcoul_eps = LIBRPA_SWITCH_ON;
+                opts.use_fullcoul_wc = opts.use_fullcoul_exx = LIBRPA_SWITCH_OFF;
+                opts.libri_chi0_threshold_C = opts.libri_chi0_threshold_G = 0;
+                opts.libri_g0w0_threshold_C = opts.libri_g0w0_threshold_G =
+                    opts.libri_g0w0_threshold_Wc = 0;
+                h.build_g0w0_sigma(opts);
+                ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h, device);
+                std::vector<Z> out;
+                if (rank == 0)
+                    for (const auto &[freq, diag] : ds->p_g0w0->sigc_diag_is_ik_f_KS.at(0).at(0))
+                        out.insert(out.end(), diag.begin(), diag.end());
+                return out;
+            };
+            bool certified_real = true;
+            const auto opt_res = run_three_orbital(false, &certified_real);
+            const auto ref_res = run_three_orbital(true, nullptr);
+            if (certified_real) status = 1;
+            if (rank == 0)
+            {
+                double diff = 0.0;
+                if (opt_res.size() != ref_res.size() || opt_res.empty()) status = 1;
+                if (!status)
+                    for (std::size_t i = 0; i < opt_res.size(); ++i)
+                        diff = std::max(diff, std::abs(opt_res[i] - ref_res[i]));
+                if (diff > 1e-11) status = 1;
+                std::cout << "THERMAL_THREE_ORBITAL_FOURIER_COUNTEREXAMPLE device=" << device
+                          << " certified_real=" << certified_real << " max_diff=" << diff << '\n';
+            }
+        }
+        // Custom response RPA grid + GW grid KMS parity, covering a near-midpoint symmetric pair,
+        // an asymmetric grid, and an energy-scaled shifted mirror pair.
+        {
+            auto run_custom_times = [&](double beta, double mu, const std::vector<double> &band_e,
+                                        const std::vector<double> &times,
+                                        const std::vector<double> &weights, bool kms_on)
+            {
+                ScopedEnvVar g1("LIBRPA_THERMAL_REAL_TENSOR", "0");
+                ScopedEnvVar g2("LIBRPA_THERMAL_KMS_FOLD", kms_on ? "1" : "0");
+                librpa::Handler h(MPI_COMM_WORLD);
+                const auto ds = api::get_dataset_instance(h);
+                const double lattice[]{4, 0, 0, 0, 5, 0, 0, 0, 6};
+                const double pi = std::acos(-1.0);
+                const double reciprocal[]{2 * pi / 4, 0, 0, 0, 2 * pi / 5, 0, 0, 0, 2 * pi / 6};
+                h.set_latvec_and_G(lattice, reciprocal);
+                h.set_atoms({0, 0}, {1, 0, 0, 3, 0, 0});
+                h.set_ao_basis_wfc({1, 1}, {{0}, {0}});
+                h.set_ao_basis_aux({1, 1}, {{0}, {0}});
+                constexpr int nk = 3;
+                std::vector<double> kpoints, energies, occupations;
+                for (int ik = 0; ik < nk; ++ik)
+                {
+                    kpoints.insert(kpoints.end(), {2 * pi * ik / (4 * nk), 0, 0});
+                    for (double e : band_e)
+                    {
+                        energies.push_back(e + 0.03 * std::cos(2 * pi * ik / nk));
+                        const double x = beta * (energies.back() - mu);
+                        occupations.push_back(x > 500.0 ? 0.0
+                                              : (x < -500.0 ? 2.0 : 2.0 / (1.0 + std::exp(x))));
+                    }
+                }
+                h.set_kgrids_kvec(nk, 1, 1, kpoints);
+                h.set_scf_dimension(1, nk, 2, 2);
+                h.set_wg_ekb_efermi(1, nk, 2, occupations.data(), energies.data(), mu);
+                h.set_fermi_dirac_reference(1.0 / beta, mu, 2.0, 1e-12);
+                const double a = 1.0 / std::sqrt(2.0);
+                const Z phase = std::polar(1.0, 0.43);
+                const Z orbitals[]{a, a * phase, -a * std::conj(phase), a};
+                for (int ik = 0; ik < nk; ++ik) h.set_wfc_packed(0, ik, 2, 2, orbitals);
+                if (rank == 0)
+                {
+                    const int r[]{0, 0, 0};
+                    for (int i = 0; i < 2; ++i)
+                        for (int j = 0; j < 2; ++j)
+                        {
+                            const double c = i == j ? 0.2 : 0.035;
+                            h.set_lri_coeff(LIBRPA_ROUTING_LIBRI, i, j, 1, 1, 1, r, &c);
+                            if (j < i) continue;
+                            for (int ik = 0; ik < nk; ++ik)
+                            {
+                                const double scale = 1.0 + 0.2 * std::cos(2 * pi * ik / nk);
+                                const Z v = (i == j ? 0.7 : 0.08) * scale;
+                                const Z vc = (i == j ? 0.5 : 0.04) * scale;
+                                h.set_aux_bare_coulomb_k_atom_pair_packed(ik, i, j, 1, 1, &v, 0);
+                                h.set_aux_cut_coulomb_k_atom_pair_packed(ik, i, j, 1, 1, &vc, 0);
+                            }
+                        }
+                }
+                const std::vector<int> rpa_fidx{0, 1};
+                const std::vector<double> rpa_cw{0.5 / beta, 1.0 / beta};
+                const int ntau_i = static_cast<int>(times.size());
+                std::vector<double> rpa_tr(2 * times.size(), 0.0), rpa_ti(2 * times.size(), 0.0);
+                double wsum = 0.0;
+                for (double w : weights) wsum += w;
+                const double wscale = beta / wsum;
+                Z mean1{0.0, 0.0};
+                std::vector<Z> row1(times.size());
+                for (std::size_t it = 0; it < times.size(); ++it)
+                {
+                    rpa_tr[it] = weights[it] * wscale;
+                    rpa_ti[it] = 0.0;
+                    const double ang = 2.0 * pi * times[it] / beta;
+                    row1[it] = (weights[it] * wscale) * Z(std::cos(ang), std::sin(ang));
+                    mean1 += row1[it];
+                }
+                mean1 /= static_cast<double>(times.size());
+                for (std::size_t it = 0; it < times.size(); ++it)
+                {
+                    const Z v = row1[it] - mean1;
+                    rpa_tr[times.size() + it] = v.real();
+                    rpa_ti[times.size() + it] = v.imag();
+                }
+                const double wmax_g = std::max(2.0, 12.0 * std::abs(band_e.back()));
+                h.set_external_thermal_rpa_grid(beta, wmax_g, wmax_g, 1e-10, 2, ntau_i,
+                                                times.data(), rpa_fidx.data(), rpa_cw.data(),
+                                                rpa_tr.data(), rpa_ti.data());
+
+                const std::vector<int> bosons{0, 1, -1}, fermions{0, -1, 1, -2};
+                const auto transform =
+                    ThermalGWTransform::from_quadrature(beta, times, weights, bosons, fermions);
+                const auto b = transform.copy_bosonic_frequency_to_time();
+                const auto f = transform.copy_fermionic_time_to_frequency();
+                std::vector<double> br(b.size), bi(b.size), fr(f.size), fi(f.size);
+                for (int i = 0; i < b.size; ++i) { br[i] = b.c[i].real(); bi[i] = b.c[i].imag(); }
+                for (int i = 0; i < f.size; ++i) { fr[i] = f.c[i].real(); fi[i] = f.c[i].imag(); }
+                h.set_external_thermal_gw_grid(beta, wmax_g, wmax_g, 2.0 * wmax_g, 1e-10, ntau_i, 3,
+                                               4, times.data(), bosons.data(), fermions.data(),
+                                               br.data(), bi.data(), fr.data(), fi.data());
+                librpa::Options opts;
+                opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+                opts.parallel_routing = LIBRPA_ROUTING_LIBRI;
+                opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
+                opts.nfreq = 2;
+                opts.ntau = ntau_i;
+                opts.use_symmetry_exx = opts.use_symmetry_rpa = opts.use_symmetry_gw =
+                    LIBRPA_SWITCH_OFF;
+                opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
+                opts.use_shrink_abfs = opts.use_shrink_chi = LIBRPA_SWITCH_OFF;
+                opts.replace_w_head = LIBRPA_SWITCH_OFF;
+                opts.use_fullcoul_eps = LIBRPA_SWITCH_ON;
+                opts.use_fullcoul_wc = opts.use_fullcoul_exx = LIBRPA_SWITCH_OFF;
+                opts.libri_chi0_threshold_C = opts.libri_chi0_threshold_G = 0;
+                opts.libri_g0w0_threshold_C = opts.libri_g0w0_threshold_G =
+                    opts.libri_g0w0_threshold_Wc = 0;
+                h.build_g0w0_sigma(opts);
+                const auto &actual_times = ds->tfg.get_time_nodes();
+                if (actual_times.size() != times.size())
+                    throw std::runtime_error("custom thermal RPA grid node count was ignored");
+                for (std::size_t it = 0; it < times.size(); ++it)
+                    if (std::abs(actual_times[it] - times[it]) > 1e-15 * std::max(1.0, beta))
+                        throw std::runtime_error("custom thermal RPA grid nodes were not installed");
+                ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h, device);
+                std::vector<Z> out;
+                if (rank == 0)
+                    for (int ik = 0; ik < nk; ++ik)
+                        for (const auto &[freq, diag] : ds->p_g0w0->sigc_diag_is_ik_f_KS.at(0).at(ik))
+                            out.insert(out.end(), diag.begin(), diag.end());
+                return out;
+            };
+            struct CustomGridCase
+            {
+                double beta;
+                double mu;
+                std::vector<double> band_e;
+                std::vector<double> times;
+                std::vector<double> weights;
+            };
+            const std::vector<CustomGridCase> cases{
+                {8.0, 0.1, {-0.2, 0.4}, {1.0, 4.0 - 1.0e-12, 4.0 + 1.0e-12, 7.0}, {2.0, 2.0, 2.0, 2.0}},
+                {8.0, 0.1, {-0.2, 0.4}, {0.5, 2.0, 5.5}, {2.0, 3.0, 3.0}},
+                {1000.0, 0.0, {-10.0, 10.0}, {0.01, 999.99 + 5.0e-10}, {500.0, 500.0}}};
+            for (std::size_t ig = 0; ig < cases.size(); ++ig)
+            {
+                const auto &c = cases[ig];
+                const auto on_res = run_custom_times(c.beta, c.mu, c.band_e, c.times, c.weights, true);
+                const auto off_res = run_custom_times(c.beta, c.mu, c.band_e, c.times, c.weights, false);
+                if (rank == 0)
+                {
+                    double diff = 0.0;
+                    if (on_res.size() != off_res.size() || on_res.empty()) status = 1;
+                    if (!status)
+                        for (std::size_t i = 0; i < on_res.size(); ++i)
+                            diff = std::max(diff, std::abs(on_res[i] - off_res[i]));
+                    if (diff > 1e-12) status = 1;
+                    std::cout << "THERMAL_KMS_EDGE_GRID_PARITY case=" << ig
+                              << " device=" << device << " max_diff=" << diff << '\n';
+                }
+            }
+        }
+        // Real-tensor certification guards: (i) distorted reciprocal lattice in IBZ k-star
+        // restore must not certify real; (ii) tau == 0.0 must not certify real while exact
+        // non-zero Gamma times certify real.
+        {
+            librpa::Handler h(MPI_COMM_WORLD);
+            const auto ds = api::get_dataset_instance(h);
+            const double pi = std::acos(-1.0);
+            const double lattice[]{4.0, 0, 0, 0, 5.0, 0, 0, 0, 6.0};
+            const double g_scale = 1.0 + 1.0e-9;
+            const double reciprocal[]{g_scale * 2.0 * pi / 4.0, 0, 0, 0, 2.0 * pi / 5.0, 0, 0, 0,
+                                      2.0 * pi / 6.0};
+            h.set_latvec_and_G(lattice, reciprocal);
+            h.set_atoms({0, 0}, {1, 0, 0, 3, 0, 0});
+            h.set_ao_basis_wfc({1, 1}, {{0}, {0}});
+            h.set_ao_basis_aux({1, 1}, {{0}, {0}});
+            h.set_basis_convention(-1, 0, LIBRPA_ANGULAR_ORDER_NATURAL, LIBRPA_RSH_COEFF_1_M,
+                                   LIBRPA_RSH_COEFF_1_M);
+            const int rotations[]{1, 0, 0, 0, 1, 0, 0, 0, 1, -1, 0, 0, 0, -1, 0, 0, 0, -1};
+            const double translations[]{0, 0, 0, 1, 0, 0};
+            h.set_symmetry_operations(2, 1, rotations, translations);
+            constexpr int nk_full = 4, nk_ibz = 3;
+            constexpr double BETA = 8.0, MU = 0.0;
+            std::vector<double> kpoints_ibz, kweights_ibz, energies, occupations;
+            const int ibz_idx[nk_ibz]{0, 1, 2};
+            const double ibz_w[nk_ibz]{0.25, 0.5, 0.25};
+            for (int ii = 0; ii < nk_ibz; ++ii)
+            {
+                const int ik = ibz_idx[ii];
+                kpoints_ibz.insert(kpoints_ibz.end(),
+                                   {g_scale * 2.0 * pi * ik / (4.0 * nk_full), 0, 0});
+                kweights_ibz.push_back(ibz_w[ii]);
+                const double occ_scale = nk_ibz * ibz_w[ii];
+                for (double e : {-0.2, 0.4})
+                {
+                    energies.push_back(e);
+                    occupations.push_back(occ_scale * 2.0 / (1.0 + std::exp(BETA * (e - MU))));
+                }
+            }
+            h.set_kgrids_kvec(nk_full, 1, 1, kpoints_ibz, kweights_ibz);
+            h.set_scf_dimension(1, nk_ibz, 2, 2);
+            h.set_wg_ekb_efermi(1, nk_ibz, 2, occupations.data(), energies.data(), MU);
+            h.set_fermi_dirac_reference(1.0 / BETA, MU, 2.0, 1e-12);
+            const double a = 1.0 / std::sqrt(2.0);
+            const Z orbitals[]{a, a, -a, a};
+            for (int ii = 0; ii < nk_ibz; ++ii) h.set_wfc_packed(0, ii, 2, 2, orbitals);
+            initialize_symmetry_context(*ds, true);
+            const bool cert_distorted = thermal_gf_all_times_are_real(
+                ds->comm_h, ds->mf, ds->pbc, ds->symmetry_context, true, ds->basis_wfc,
+                ds->pbc.kfrac_list, {1.0, -1.0});
+            if (cert_distorted) status = 1;
+
+            librpa::Handler h0(MPI_COMM_WORLD);
+            const auto ds0 = api::get_dataset_instance(h0);
+            const double rec0[]{2.0 * pi / 4.0, 0, 0, 0, 2.0 * pi / 5.0, 0, 0, 0, 2.0 * pi / 6.0};
+            h0.set_latvec_and_G(lattice, rec0);
+            h0.set_atoms({0, 0}, {1, 0, 0, 3, 0, 0});
+            h0.set_ao_basis_wfc({1, 1}, {{0}, {0}});
+            h0.set_ao_basis_aux({1, 1}, {{0}, {0}});
+            h0.set_kgrids_kvec(1, 1, 1, {0, 0, 0});
+            const double e0[]{-0.2, 0.4};
+            const double o0[]{2.0 / (1.0 + std::exp(BETA * (e0[0] - MU))),
+                              2.0 / (1.0 + std::exp(BETA * (e0[1] - MU)))};
+            h0.set_scf_dimension(1, 1, 2, 2);
+            h0.set_wg_ekb_efermi(1, 1, 2, o0, e0, MU);
+            h0.set_fermi_dirac_reference(1.0 / BETA, MU, 2.0, 1e-12);
+            h0.set_wfc_packed(0, 0, 2, 2, orbitals);
+            const bool cert_gamma_nonzero = thermal_gf_all_times_are_real(
+                ds0->comm_h, ds0->mf, ds0->pbc, ds0->symmetry_context, false, ds0->basis_wfc,
+                ds0->pbc.kfrac_list, {1.0, -1.0});
+            const bool cert_zero_tau = thermal_gf_all_times_are_real(
+                ds0->comm_h, ds0->mf, ds0->pbc, ds0->symmetry_context, false, ds0->basis_wfc,
+                ds0->pbc.kfrac_list, {0.0});
+            if (!cert_gamma_nonzero || cert_zero_tau) status = 1;
+            if (rank == 0)
+                std::cout << "THERMAL_IBZ_DISTORTED_AND_ZERO_TAU cert_distorted="
+                          << cert_distorted << " cert_gamma_nonzero=" << cert_gamma_nonzero
+                          << " cert_zero_tau=" << cert_zero_tau << '\n';
+        }
+        // Rank-skewed LIBRPA_TETRA_SOURCE_G must fail collectively without hanging.
+        int nprocs = 1;
+        MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
+        if (nprocs > 1)
+        {
+            std::optional<ScopedEnvVar> skew_env;
+            if (rank == 0) skew_env.emplace("LIBRPA_TETRA_SOURCE_G", "enabled");
+            else skew_env.emplace("LIBRPA_TETRA_SOURCE_G", "");
+            MpiCommHandler world_h(MPI_COMM_WORLD, true);
+            int caught = 0;
+            try
+            {
+                (void)collective_tetrahedron_source_g_requested(world_h);
+            }
+            catch (const std::invalid_argument &)
+            {
+                caught = 1;
+            }
+            MPI_Allreduce(MPI_IN_PLACE, &caught, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+            if (caught != nprocs) status = 1;
+            if (rank == 0)
+                std::cout << "THERMAL_RANK_SKEWED_TETRA_REJECTED caught=" << caught << "/"
+                          << nprocs << '\n';
+        }
+        // Full-grid k-star restore with paired {tau0, tau1}: broken star energy symmetry
+        // invisible at tau0=1.0 must be detected at tau1=99.0 and fall back to direct full-k.
+        {
+            auto run_paired_restore = [&](bool use_sym, LibrpaParallelRouting routing)
+            {
+                ScopedEnvVar g1("LIBRPA_THERMAL_REAL_TENSOR", "0");
+                librpa::Handler h(MPI_COMM_WORLD);
+                const auto ds = api::get_dataset_instance(h);
+                const double lattice[]{4, 0, 0, 0, 5, 0, 0, 0, 6};
+                const double pi = std::acos(-1.0);
+                const double reciprocal[]{2 * pi / 4, 0, 0, 0, 2 * pi / 5, 0, 0, 0, 2 * pi / 6};
+                h.set_latvec_and_G(lattice, reciprocal);
+                h.set_atoms({0, 0}, {1, 0, 0, 3, 0, 0});
+                h.set_ao_basis_wfc({1, 1}, {{0}, {0}});
+                h.set_ao_basis_aux({1, 1}, {{0}, {0}});
+                h.set_basis_convention(-1, 0, LIBRPA_ANGULAR_ORDER_NATURAL, LIBRPA_RSH_COEFF_1_M,
+                                       LIBRPA_RSH_COEFF_1_M);
+                if (use_sym)
+                {
+                    const int rotations[]{1, 0, 0, 0, 1, 0, 0, 0, 1, -1, 0, 0, 0, -1, 0, 0, 0, -1};
+                    const double translations[]{0, 0, 0, 1, 0, 0};
+                    h.set_symmetry_operations(2, 1, rotations, translations);
+                }
+                constexpr int nk = 3;
+                constexpr double BETA = 100.0, MU = 0.0;
+                const double e_k[nk][2]{{-1.0, 1.0}, {-1.0, 1.0}, {-1.1, 1.0}};
+                std::vector<double> kpoints, energies, occupations;
+                for (int ik = 0; ik < nk; ++ik)
+                {
+                    kpoints.insert(kpoints.end(), {2 * pi * ik / (4 * nk), 0, 0});
+                    for (int ib = 0; ib < 2; ++ib)
+                    {
+                        energies.push_back(e_k[ik][ib]);
+                        const double x = BETA * (e_k[ik][ib] - MU);
+                        occupations.push_back(x > 500.0 ? 0.0
+                                              : (x < -500.0 ? 2.0 : 2.0 / (1.0 + std::exp(x))));
+                    }
+                }
+                h.set_kgrids_kvec(nk, 1, 1, kpoints);
+                h.set_scf_dimension(1, nk, 2, 2);
+                h.set_wg_ekb_efermi(1, nk, 2, occupations.data(), energies.data(), MU);
+                h.set_fermi_dirac_reference(1.0 / BETA, MU, 2.0, 1e-12);
+                const double a = 1.0 / std::sqrt(2.0);
+                const Z orbitals[]{a, a, -a, a};
+                for (int ik = 0; ik < nk; ++ik) h.set_wfc_packed(0, ik, 2, 2, orbitals);
+                if (rank == 0)
+                {
+                    const int r[]{0, 0, 0};
+                    for (int i = 0; i < 2; ++i)
+                        for (int j = 0; j < 2; ++j)
+                        {
+                            const double c = i == j ? 0.2 : 0.035;
+                            h.set_lri_coeff(LIBRPA_ROUTING_LIBRI, i, j, 1, 1, 1, r, &c);
+                            if (j < i) continue;
+                            for (int ik = 0; ik < nk; ++ik)
+                            {
+                                const Z v = i == j ? 0.7 : 0.08;
+                                const Z vc = i == j ? 0.5 : 0.04;
+                                h.set_aux_bare_coulomb_k_atom_pair_packed(ik, i, j, 1, 1, &v, 0);
+                                h.set_aux_cut_coulomb_k_atom_pair_packed(ik, i, j, 1, 1, &vc, 0);
+                            }
+                        }
+                }
+                const std::vector<double> times{1.0, 99.0}, weights{50.0, 50.0};
+                const std::vector<int> bosons{0, 1, -1}, fermions{0, -1, 1, -2};
+                const auto transform =
+                    ThermalGWTransform::from_quadrature(BETA, times, weights, bosons, fermions);
+                const auto b = transform.copy_bosonic_frequency_to_time();
+                const auto f = transform.copy_fermionic_time_to_frequency();
+                std::vector<double> br(b.size), bi(b.size), fr(f.size), fi(f.size);
+                for (int i = 0; i < b.size; ++i) { br[i] = b.c[i].real(); bi[i] = b.c[i].imag(); }
+                for (int i = 0; i < f.size; ++i) { fr[i] = f.c[i].real(); fi[i] = f.c[i].imag(); }
+                h.set_external_thermal_gw_grid(BETA, 2.0, 2.0, 4.0, 1e-10, 2, 3, 4, times.data(),
+                                               bosons.data(), fermions.data(), br.data(), bi.data(),
+                                               fr.data(), fi.data());
+                librpa::Options opts;
+                opts.use_gpu = device ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+                opts.parallel_routing = routing;
+                opts.tfgrids_type = LIBRPA_TFGRID_FD_MATSUBARA;
+                opts.nfreq = 2;
+                opts.ntau = 2;
+                opts.use_symmetry_exx = opts.use_symmetry_rpa = LIBRPA_SWITCH_OFF;
+                opts.use_symmetry_gw = use_sym ? LIBRPA_SWITCH_ON : LIBRPA_SWITCH_OFF;
+                opts.use_kpara_scf_eigvec = LIBRPA_SWITCH_OFF;
+                opts.use_shrink_abfs = opts.use_shrink_chi = LIBRPA_SWITCH_OFF;
+                opts.replace_w_head = LIBRPA_SWITCH_OFF;
+                opts.use_fullcoul_eps = LIBRPA_SWITCH_ON;
+                opts.use_fullcoul_wc = opts.use_fullcoul_exx = LIBRPA_SWITCH_OFF;
+                opts.libri_chi0_threshold_C = opts.libri_chi0_threshold_G = 0;
+                opts.libri_g0w0_threshold_C = opts.libri_g0w0_threshold_G =
+                    opts.libri_g0w0_threshold_Wc = 0;
+                h.build_g0w0_sigma(opts);
+                ds->p_g0w0->build_sigc_matrix_KS_kgrid_blacs(ds->blacs_h, device);
+                std::vector<Z> out;
+                if (rank == 0)
+                    for (int ik = 0; ik < nk; ++ik)
+                        for (const auto &[freq, diag] : ds->p_g0w0->sigc_diag_is_ik_f_KS.at(0).at(ik))
+                            out.insert(out.end(), diag.begin(), diag.end());
+                return out;
+            };
+#ifdef LIBRPA_USE_LIBGDLA
+            const auto paired_routing = LIBRPA_ROUTING_LIBGDLA;
+#else
+            const auto paired_routing = LIBRPA_ROUTING_LIBRI;
+#endif
+            const auto paired_sym = run_paired_restore(true, paired_routing);
+            const auto paired_ref = run_paired_restore(false, LIBRPA_ROUTING_LIBRI);
+            if (rank == 0)
+            {
+                double diff = 0.0;
+                if (paired_sym.size() != paired_ref.size() || paired_sym.empty()) status = 1;
+                if (!status)
+                    for (std::size_t i = 0; i < paired_sym.size(); ++i)
+                        diff = std::max(diff, std::abs(paired_sym[i] - paired_ref[i]));
+                if (diff > 1e-10) status = 1;
+                std::cout << "THERMAL_PAIRED_FULLGRID_RESTORE device=" << device
+                          << " max_diff=" << diff << '\n';
+            }
+        }
+#ifdef LIBRPA_USE_LIBGDLA
+        // Parity between LibGDLA and LibRI thermal GW and QSGW (real + complex + IBZ + symmetry).
+        {
+            for (bool broken_tr : {false, true})
+            {
+                const int flags = broken_tr ? 0 : 7;
+                const bool ibz_mode = !broken_tr;
+                const auto libri_res = run(device, flags, 3, ibz_mode, ibz_mode,
+                                           LIBRPA_ROUTING_LIBRI, broken_tr);
+                const auto gdla_res = run(device, flags, 3, ibz_mode, ibz_mode,
+                                          LIBRPA_ROUTING_LIBGDLA, broken_tr);
+                if (rank == 0)
+                {
+                    double diff = 0.0;
+                    if (libri_res.size() != gdla_res.size() || libri_res.empty()) status = 1;
+                    if (!status)
+                        for (std::size_t i = 0; i < libri_res.size(); ++i)
+                            diff = std::max(diff, std::abs(libri_res[i] - gdla_res[i]));
+                    if (diff > 1e-10) status = 1;
+                    std::cout << "THERMAL_GDLA_GW_PARITY broken_tr=" << broken_tr
+                              << " device=" << device << " max_diff=" << diff << '\n';
+                }
+            }
+            const auto qsgw_libri = run_qsgw(device, 7, true, LIBRPA_ROUTING_LIBRI);
+            const auto qsgw_gdla = run_qsgw(device, 7, true, LIBRPA_ROUTING_LIBGDLA);
+            if (rank == 0)
+            {
+                double diff = 0.0;
+                if (qsgw_libri.size() != qsgw_gdla.size() || qsgw_libri.size() < 5) status = 1;
+                if (!status)
+                    for (std::size_t i = 0; i < qsgw_libri.size(); ++i)
+                        diff = std::max(diff, std::abs(qsgw_libri[i] - qsgw_gdla[i]));
+                if (diff > 1e-10) status = 1;
+                std::cout << "THERMAL_GDLA_QSGW_PARITY device=" << device
+                          << " n_state=" << qsgw_libri.size()
+                          << " max_state_diff=" << diff << '\n';
+            }
+        }
+#endif
     }
     catch (const std::exception &error)
     {

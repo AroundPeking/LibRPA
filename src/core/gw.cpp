@@ -12,9 +12,11 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -239,10 +241,13 @@ using ThermalSigcTensorMap =
 // LibRI has completed all four GWc C C-dagger contraction sectors in every
 // input tensor. Only then may different real-space images be folded onto the
 // original BvK representative.
-static ThermalSigcTensorMap fold_tetrahedron_sigc_R(
-    const ThermalSigcTensorMap &unfolded, const Vector3_Order<int> &bvk_period)
+template <typename Tdata>
+static std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>>
+fold_tetrahedron_sigc_R(
+    const std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> &unfolded,
+    const Vector3_Order<int> &bvk_period)
 {
-    ThermalSigcTensorMap folded;
+    std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>> folded;
     for (const auto &[i, blocks] : unfolded)
         for (const auto &[jR, tensor] : blocks)
         {
@@ -1896,23 +1901,26 @@ static void build_gf_libri_kserial(
             restore_symmetry_kstars_from_full_grid ? &full_grid_kstar_representatives : nullptr);
     };
     // Full-grid wavefunctions can carry a gauge that is not reproduced exactly from k-star
-    // metadata. Keep the representative route only when a cheap sample matches direct full-k.
+    // metadata. Keep the representative route only when every requested tau matches direct full-k
+    // on a probe cell (so paired {tau0, tau1} calls cannot pass on tau0 while failing on tau1).
     if (restore_symmetry_kstars_from_full_grid && !taus.empty() && !Rs_vec.empty())
     {
         constexpr double restore_check_tol = 1e-6;
-        const std::vector<double> tau_check{taus.front()};
         const std::vector<Vector3_Order<int>> R_check{Rs_vec.front()};
-        const auto restored_check =
-            restore_gf(tau_check, R_check).at(tau_check.front()).at(R_check.front());
-        const auto direct_check =
-            mf.get_gf_cplx_imagtimes_Rs(
-                  ispin, ispinor_bra, ispinor_ket, kfrac_list, tau_check, R_check)
-                .at(tau_check.front()).at(R_check.front());
-        const auto diff = restored_check - direct_check;
-        if (diff.get_max_abs() > restore_check_tol)
+        const auto restored_check = restore_gf(taus, R_check);
+        const auto direct_check = mf.get_gf_cplx_imagtimes_Rs(
+            ispin, ispinor_bra, ispinor_ket, kfrac_list, taus, R_check);
+        for (const double tau_c : taus)
         {
-            restore_symmetry_kstars_from_full_grid = false;
-            member_kfrac_targets.clear();
+            const auto diff =
+                restored_check.at(tau_c).at(R_check.front()) -
+                direct_check.at(tau_c).at(R_check.front());
+            if (diff.get_max_abs() > restore_check_tol)
+            {
+                restore_symmetry_kstars_from_full_grid = false;
+                member_kfrac_targets.clear();
+                break;
+            }
         }
     }
     auto gf = (restore_symmetry_kstars || restore_symmetry_kstars_from_full_grid)
@@ -2156,12 +2164,19 @@ static void prepare_dense_wc_libri(
 ThermalSigcRspace G0W0::build_thermal_spacetime(
     const AtomicBasis &atbasis_abf, const Cs_LRI &lri_cs,
     std::map<double, std::map<Vector3_Order<double>, Matz>> wc_freq_q, const ArrayDesc &ad_wc,
-    const ThermalGWTransform &transform) const
+    const ThermalGWTransform &transform, bool use_gpu, bool wc_positive_even_only,
+    LibrpaParallelRouting parallel_routing) const
 {
 #ifndef LIBRPA_USE_LIBRI
     throw std::runtime_error("thermal spacetime requires LibRI");
 #else
-    const bool use_tetra_unfolded_grid = tetrahedron_full_gw_requested();
+    const bool request_gdla = parallel_routing == LIBRPA_ROUTING_LIBGDLA;
+#ifndef LIBRPA_USE_LIBGDLA
+    if (request_gdla)
+        throw LIBRPA_RUNTIME_ERROR("LibGDLA thermal CWCG requires LIBRPA_USE_LIBGDLA=ON");
+#endif
+    const bool use_tetra_unfolded_grid = collective_tetrahedron_full_gw_requested(comm_h);
+    (void)collective_tetrahedron_source_g_requested(comm_h);
     const auto tetra_grid = use_tetra_unfolded_grid
                                 ? build_tetrahedron_unfolded_grid(
                                       pbc.period, tetrahedron_unfolded_image_factors())
@@ -2358,52 +2373,289 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
     const auto major = wc_freq_q.begin()->second.begin()->second.major();
     IndexScheduler sched_wc;
     sched_wc.init(distribution, atbasis_abf, atbasis_abf, ad_wc, major == MAJOR::ROW);
-    using TensorMap =
-        std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>>;
-    RI::GW<int, int, 3, cplxdb> gw_libri;
     std::map<int, std::array<double, 3>> atoms_pos;
     for (int i = 0; i < atbasis_wfc.n_atoms; ++i) atoms_pos[i] = {0, 0, 0};
-    gw_libri.set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array, libri_period);
-    gw_libri.set_symmetry(false, {});
-    if (use_rspace_symmetry)
-        gw_libri.lri.filter_atom =
-            std::make_shared<LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, cplxdb>>(
-                gw_libri.lri.period, irreducible_sector);
-    TensorMap cs;
-    for (const auto &[i, jrmap] : lri_cs.data_libri)
-        for (const auto &[jr, c] : jrmap) cs[i][jr] = RI::Global_Func::convert<cplxdb>(c);
-    gw_libri.set_Cs(cs, libri_threshold_C);
     const auto pairs = generate_atom_pair_from_nat(atbasis_wfc.n_atoms, true);
     const auto ijrs = dispatch_vector_prod(pairs, thermal_rlist, comm_h.myid, comm_h.nprocs, true,
                                            false);
+    const auto &times = transform.get_times();
     const auto f = transform.copy_fermionic_time_to_frequency();
     const auto &labels = transform.get_fermionic_indices();
+    const std::size_t n_labels = labels.size();
     ThermalSigcRspace result{
         transform.get_fermionic_grid(), {}, mf.get_fermi_dirac_reference().chemical_potential_ha};
-    thermal_Wc_freq_q_to_tau_R_stream(
-        comm_h, wc_freq_q, pbc, transform, thermal_rlist,
-        [&](const std::size_t itau, const double tau, std::map<Vector3_Order<int>, Matz> &&wc_tau_r)
+
+    // Certify collectively across all ranks whether scalar G(R, tau) is strictly real
+    // for every tau in times via exact k/-k degenerate spectral-projector TR pairing.
+    // Broadcast the env toggle from rank 0 so rank-local overrides cannot diverge.
+    int allow_real_flag = 1;
+    if (comm_h.is_root())
+    {
+        const char *real_env = std::getenv("LIBRPA_THERMAL_REAL_TENSOR");
+        if (real_env && std::string_view(real_env) == "0") allow_real_flag = 0;
+    }
+    MPI_Bcast(&allow_real_flag, 1, MPI_INT, 0, comm_h.comm);
+    const bool allow_real_tensor = (allow_real_flag != 0);
+    const bool gf_is_real =
+        allow_real_tensor &&
+        thermal_gf_all_times_are_real(comm_h, mf, pbc, symmetry_context,
+                                      this->use_symmetry_context, atbasis_wfc, pbc.kfrac_list,
+                                      times);
+
+    std::optional<RI::GW<int, int, 3, double>> gw_real;
+    std::optional<RI::GW<int, int, 3, cplxdb>> gw_cplx;
+#ifdef LIBRPA_USE_LIBGDLA
+    std::optional<gdla::contractions::GW> gw_gdla_real;
+    using PeriodicCplxGW = gdla::contractions::PeriodicGW<cplxdb>;
+    std::optional<PeriodicCplxGW> gw_gdla_cplx;
+    const bool periodic_gdla = gdla_periodic_grid(pbc);
+    const bool use_gf_symmetry =
+        this->use_symmetry_context && symmetry_allows_gf_reuse(mf, symmetry_context, pbc.kfrac_list);
+    std::optional<bool> last_gdla_paired;
+#endif
+    bool solver_initialized = false;
+    bool use_real_gw = false;
+    bool use_gdla_gw = false;
+
+    const auto process_time_group =
+        [&](auto &gw_solver, auto scalar_tag, auto is_gdla_tag,
+            const std::vector<std::size_t> &time_group,
+            std::map<Vector3_Order<int>, Matz> &&wc_tau_r)
+    {
+        using Tdata = decltype(scalar_tag);
+        constexpr bool is_gdla = decltype(is_gdla_tag)::value;
+        using TMap = std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<Tdata>>>;
+        const double start_time = MPI_Wtime();
+
+        // Redistribute all R-vector BLACS Wc(R, tau) matrices in a single coalesced
+        // MPI_Alltoallv batch (thread-safe under MPI_THREAD_FUNNELED), then unpack
+        // into LibRI/LibGDLA tensors in parallel across R vectors.
+        struct WBlock
         {
-            const double start_time = MPI_Wtime();
-            TensorMap ws;
-            for (auto &[r, mat] : wc_tau_r)
+            int i;
+            int j;
+            std::array<int, 3> r;
+            RI::Tensor<Tdata> tensor;
+        };
+        std::vector<Vector3_Order<int>> r_keys;
+        std::vector<const Matz *> mat_ptrs;
+        r_keys.reserve(wc_tau_r.size());
+        mat_ptrs.reserve(wc_tau_r.size());
+        for (const auto &[r, mat] : wc_tau_r)
+        {
+            r_keys.push_back(r);
+            mat_ptrs.push_back(&mat);
+        }
+        std::vector<ap_p_map<Matz>> ap_blocks_by_r;
+        fill_ap_maps_batch_from_blacs_dist_scheduler(ap_blocks_by_r, mat_ptrs, sched_wc,
+                                                     atbasis_abf, atbasis_abf, ad_wc);
+        wc_tau_r.clear();
+        std::vector<std::vector<WBlock>> blocks_by_r(r_keys.size());
+#pragma omp parallel for schedule(static)
+        for (std::size_t ir = 0; ir < r_keys.size(); ++ir)
+        {
+            const auto &r = r_keys[ir];
+            auto &blocks = ap_blocks_by_r[ir];
+            auto &out_vec = blocks_by_r[ir];
+            out_vec.reserve(blocks.size());
+            for (auto &[ij, block] : blocks)
             {
-                auto blocks = get_ap_map_from_blacs_dist_scheduler(mat, sched_wc, atbasis_abf,
-                                                                   atbasis_abf, ad_wc);
-                for (auto &[ij, block] : blocks)
+                const std::size_t ni = atbasis_abf.get_atom_nb(ij.first);
+                const std::size_t nj = atbasis_abf.get_atom_nb(ij.second);
+                if constexpr (std::is_same_v<Tdata, double>)
+                {
+                    auto real_buf = std::make_shared<std::valarray<double>>(ni * nj);
+                    if (block.is_row_major())
+                    {
+                        const cplxdb *src = block.ptr();
+                        for (std::size_t k = 0; k < ni * nj; ++k) (*real_buf)[k] = src[k].real();
+                    }
+                    else
+                    {
+                        for (std::size_t a = 0; a < ni; ++a)
+                            for (std::size_t b = 0; b < nj; ++b)
+                                (*real_buf)[a * nj + b] = block(a, b).real();
+                    }
+                    out_vec.push_back({as_int(ij.first), as_int(ij.second), {r.x, r.y, r.z},
+                                       RI::Tensor<double>({ni, nj}, std::move(real_buf))});
+                }
+                else
                 {
                     if (block.is_col_major()) block.swap_to_row_major();
-                    ws[as_int(ij.first)][{as_int(ij.second), {r.x, r.y, r.z}}] = RI::Tensor<cplxdb>(
-                        {atbasis_abf.get_atom_nb(ij.first), atbasis_abf.get_atom_nb(ij.second)},
-                        block.sptr());
+                    out_vec.push_back({as_int(ij.first), as_int(ij.second), {r.x, r.y, r.z},
+                                       RI::Tensor<cplxdb>({ni, nj}, block.sptr())});
                 }
             }
-            gw_libri.set_Ws(ws, libri_threshold_Wc);
-            const double w_ready_time = MPI_Wtime();
+            blocks.clear();
+        }
+        ap_blocks_by_r.clear();
+        TMap ws;
+        for (auto &vec : blocks_by_r)
+            for (auto &blk : vec)
+                ws[blk.i][{blk.j, blk.r}] = std::move(blk.tensor);
+        blocks_by_r.clear();
+        gw_solver.set_Ws(ws, libri_threshold_Wc);
+        ws.clear();
+        const double w_ready_time = MPI_Wtime();
+
+        const auto finalize_sigma =
+            [&](const std::size_t itau, const int spin, TMap &sigmas, const double w_setup_s,
+                const double g_setup_s, const double contract_s)
+        {
+            const double restore_start = MPI_Wtime();
+            if (use_rspace_symmetry)
+                collective_check(
+                    [&]
+                    {
+                        sigmas = restore_symmetry_ao_rspace_tensor_map_gw(
+                            sigmas, symmetry_context,
+                            symmetry_context.rspace_sector_stars, atbasis_wfc);
+                    });
+            if (use_tetra_unfolded_grid)
+                collective_check(
+                    [&]
+                    {
+                        sigmas = fold_tetrahedron_sigc_R(sigmas, pbc.period);
+                    });
+            const double restored_time = MPI_Wtime();
+            // G_lib already contains the GW sign. F contains the full integral weight.
+            collective_check(
+                [&]
+                {
+                    struct SigBlock
+                    {
+                        const Tdata *src;
+                        std::size_t size;
+                    };
+                    std::vector<SigBlock> sig_blocks;
+                    std::vector<cplxdb *> dst_ptrs;
+                    for (const auto &[i, jrmap] : sigmas)
+                        for (const auto &[jr, sigma] : jrmap)
+                        {
+                            const int j = jr.first;
+                            const Vector3_Order<int> r{jr.second[0], jr.second[1], jr.second[2]};
+                            const auto ni = atbasis_wfc.get_atom_nb(i),
+                                       nj = atbasis_wfc.get_atom_nb(j);
+                            sig_blocks.push_back({sigma.ptr(), ni * nj});
+                            for (std::size_t n = 0; n < n_labels; ++n)
+                            {
+                                auto &rmap = result.blocks[spin][labels[n]][{i, j}];
+                                auto entry = rmap.find(r);
+                                if (entry == rmap.end())
+                                    entry = rmap.emplace(r, Matz(ni, nj, MAJOR::ROW)).first;
+                                dst_ptrs.push_back(entry->second.ptr());
+                            }
+                        }
+                    std::vector<cplxdb> pos_weights(n_labels);
+                    for (std::size_t n = 0; n < n_labels; ++n) pos_weights[n] = f(n, itau);
+                    int nonfinite_found = 0;
+                    const std::size_t n_blocks = sig_blocks.size();
+#pragma omp parallel for schedule(static) reduction(| : nonfinite_found)
+                    for (std::size_t ib = 0; ib < n_blocks; ++ib)
+                    {
+                        const Tdata *src = sig_blocks[ib].src;
+                        const std::size_t len = sig_blocks[ib].size;
+                        for (std::size_t n = 0; n < n_labels; ++n)
+                        {
+                            const cplxdb w = pos_weights[n];
+                            cplxdb *dst = dst_ptrs[ib * n_labels + n];
+                            for (std::size_t k = 0; k < len; ++k)
+                            {
+                                dst[k] += w * src[k];
+                                if (!std::isfinite(dst[k].real()) ||
+                                    !std::isfinite(dst[k].imag()))
+                                    nonfinite_found = 1;
+                            }
+                        }
+                    }
+                    if (nonfinite_found) throw std::overflow_error("nonfinite thermal Sigma");
+                });
+            if (comm_h.is_root())
+                global::lib_printf(
+                    "Thermal Sigma tau %zu/%zu spin %d: W setup %.6fs G setup %.6fs "
+                    "LibRI contraction %.6fs symmetry restore %.6fs frequency accumulation "
+                    "%.6fs\n",
+                    itau + 1, times.size(), spin, w_setup_s, g_setup_s, contract_s,
+                    restored_time - restore_start, MPI_Wtime() - restored_time);
+            sigmas.clear();
+        };
+
+#ifdef LIBRPA_USE_LIBGDLA
+        if constexpr (is_gdla)
+        {
+            if (time_group.size() == 2)
+            {
+                const std::size_t itau0 = time_group[0];
+                const std::size_t itau1 = time_group[1];
+                const double tau0 = times[itau0];
+                const double tau1 = times[itau1];
+                const std::array<std::string, 2> names{"positive", "negative"};
+                for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+                {
+                    const double g_start = MPI_Wtime();
+                    std::map<double, TMap> gs_pair;
+                    collective_check(
+                        [&]
+                        {
+                            build_gf_libri_kserial(mf, atbasis_wfc, spin, 0, 0, pbc,
+                                                   symmetry_context, this->use_symmetry_context,
+                                                   pbc.kfrac_list, {tau0, tau1}, ijrs, gs_pair);
+                        });
+                    set_gdla_signed_g(gw_solver, gs_pair.at(tau0), gs_pair.at(tau1),
+                                      libri_threshold_G, names, 0);
+                    gs_pair.clear();
+                    const double g_ready = MPI_Wtime();
+                    std::array<TMap, 2> sigma_pair;
+                    const bool paired = try_gdla_paired_sigmas(gw_solver, names, sigma_pair, 0);
+                    if (paired)
+                    {
+                        log_gdla_profile(gw_solver, spin + 1, static_cast<int>(itau0 + 1), "both",
+                                         0);
+                    }
+                    else
+                    {
+                        for (std::size_t k = 0; k < 2; ++k)
+                        {
+                            gw_solver.cal_Sigmas({"", "", names[k]});
+                            log_gdla_profile(gw_solver, spin + 1,
+                                             static_cast<int>(time_group[k] + 1),
+                                             names[k].c_str(), 0);
+                            sigma_pair[k] = std::move(gw_solver.Sigmas);
+                        }
+                    }
+                    const double contracted = MPI_Wtime();
+                    if (comm_h.is_root() && paired != last_gdla_paired)
+                    {
+                        printf_comm_root(
+                            comm_h,
+                            "Thermal LibGDLA %s CWCG dispatch spin=%d tau_pair=(%zu,%zu) "
+                            "paired_calls=%s\n",
+                            use_real_gw ? (periodic_gdla ? "periodic" : "Gamma") : "complex",
+                            spin + 1, itau0 + 1, itau1 + 1, paired ? "paired" : "separate");
+                        last_gdla_paired = paired;
+                    }
+                    for (const auto &nm : names) gw_solver.free_Gs(nm);
+                    const double w_setup_s = (spin == 0) ? (w_ready_time - start_time) : 0.0;
+                    const double half_g = 0.5 * (g_ready - g_start);
+                    const double half_c = 0.5 * (contracted - g_ready);
+                    finalize_sigma(itau0, spin, sigma_pair[0], w_setup_s, half_g, half_c);
+                    finalize_sigma(itau1, spin, sigma_pair[1], 0.0, half_g, half_c);
+                }
+                gw_solver.free_Ws();
+                return;
+            }
+        }
+#endif
+
+        for (std::size_t gi = 0; gi < time_group.size(); ++gi)
+        {
+            const std::size_t itau = time_group[gi];
+            const double tau = times[itau];
+            const double w_setup_s = (gi == 0) ? (w_ready_time - start_time) : 0.0;
             for (int spin = 0; spin < mf.get_n_spins(); ++spin)
             {
                 const double g_start_time = MPI_Wtime();
-                std::map<double, TensorMap> gs;
+                std::map<double, TMap> gs;
                 collective_check(
                     [&]
                     {
@@ -2411,70 +2663,163 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                                                this->use_symmetry_context, pbc.kfrac_list, {tau},
                                                ijrs, gs);
                     });
-                gw_libri.set_Gs(gs.at(tau), libri_threshold_G);
+                gw_solver.set_Gs(gs.at(tau), libri_threshold_G);
                 const double g_ready_time = MPI_Wtime();
-                gw_libri.cal_Sigmas();
+                gw_solver.cal_Sigmas();
                 const double contracted_time = MPI_Wtime();
-                if (use_rspace_symmetry)
-                    collective_check(
-                        [&]
-                        {
-                            gw_libri.Sigmas = restore_symmetry_ao_rspace_tensor_map_gw(
-                                gw_libri.Sigmas, symmetry_context,
-                                symmetry_context.rspace_sector_stars, atbasis_wfc);
-                        });
-                if (use_tetra_unfolded_grid)
-                    collective_check(
-                        [&]
-                        {
-                            gw_libri.Sigmas =
-                                fold_tetrahedron_sigc_R(gw_libri.Sigmas, pbc.period);
-                        });
-                const double restored_time = MPI_Wtime();
-                gw_libri.free_Gs();
-                // G_lib already contains the GW sign. F contains the full integral weight.
-                collective_check(
-                    [&]
-                    {
-                        for (const auto &[i, jrmap] : gw_libri.Sigmas)
-                            for (const auto &[jr, sigma] : jrmap)
-                            {
-                                const int j = jr.first;
-                                const Vector3_Order<int> r{jr.second[0], jr.second[1],
-                                                           jr.second[2]};
-                                const auto ni = atbasis_wfc.get_atom_nb(i),
-                                           nj = atbasis_wfc.get_atom_nb(j);
-                                for (std::size_t n = 0; n < labels.size(); ++n)
-                                {
-                                    auto &rmap = result.blocks[spin][labels[n]][{i, j}];
-                                    auto entry = rmap.find(r);
-                                    if (entry == rmap.end())
-                                        entry = rmap.emplace(r, Matz(ni, nj, MAJOR::ROW)).first;
-                                    auto &out = entry->second;
-                                    for (std::size_t a = 0; a < ni; ++a)
-                                        for (std::size_t b = 0; b < nj; ++b)
-                                        {
-                                            out(a, b) += f(n, itau) * sigma(a, b);
-                                            if (!std::isfinite(out(a, b).real()) ||
-                                                !std::isfinite(out(a, b).imag()))
-                                                throw std::overflow_error(
-                                                    "nonfinite thermal Sigma");
-                                        }
-                                }
-                            }
-                    });
-                if (comm_h.is_root())
-                    global::lib_printf(
-                        "Thermal Sigma tau %zu/%zu spin %d: W setup %.6fs G setup %.6fs "
-                        "LibRI contraction %.6fs symmetry restore %.6fs frequency accumulation "
-                        "%.6fs\n",
-                        itau + 1, transform.get_times().size(), spin, w_ready_time - start_time,
-                        g_ready_time - g_start_time, contracted_time - g_ready_time,
-                        restored_time - contracted_time, MPI_Wtime() - restored_time);
-                gw_libri.Sigmas.clear();
+                gw_solver.free_Gs();
+                finalize_sigma(itau, spin, gw_solver.Sigmas, spin == 0 ? w_setup_s : 0.0,
+                               g_ready_time - g_start_time, contracted_time - g_ready_time);
             }
-            gw_libri.free_Ws();
-        });
+        }
+        gw_solver.free_Ws();
+    };
+
+    thermal_Wc_freq_q_to_tau_R_stream_grouped(
+        comm_h, wc_freq_q, pbc, transform, thermal_rlist,
+        [&](const std::vector<std::size_t> &time_group, const bool wc_is_real,
+            std::map<Vector3_Order<int>, Matz> &&wc_tau_r)
+        {
+            if (!solver_initialized)
+            {
+                use_real_gw = gf_is_real && wc_is_real;
+#ifdef LIBRPA_USE_LIBGDLA
+                if (request_gdla)
+                {
+                    const bool gdla_supported =
+                        !use_tetra_unfolded_grid && (periodic_gdla || gdla_gamma_grid(pbc)) &&
+                        atbasis_wfc.n_atoms > 0 &&
+                        (!use_rspace_symmetry ||
+                         (use_real_gw ? gdla_output_sectors<gdla::contractions::GW>
+                                      : gdla_output_sectors<PeriodicCplxGW>));
+                    if (gdla_supported)
+                    {
+                        const auto atom_nw = atbasis_wfc.get_atom_nb_map<int>();
+                        const auto naux = atbasis_abf.get_atom_nb_map<int>();
+                        if (use_real_gw)
+                        {
+                            gw_gdla_real.emplace();
+                            gw_gdla_real->use_gpu(use_gpu);
+                            gdla_gw_layout(*gw_gdla_real, atom_nw, naux, use_rspace_symmetry,
+                                           periodic_gdla || (use_gpu && comm_h.nprocs > 1));
+                            if (!periodic_gdla && !use_rspace_symmetry && !use_gpu)
+                                configure_gdla_cpu_panels(*gw_gdla_real, 0);
+                            gw_gdla_real->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array,
+                                                       libri_period);
+                            gw_gdla_real->set_Cs(lri_cs.data_libri, libri_threshold_C);
+                            if (use_rspace_symmetry)
+                            {
+                                gw_gdla_real->set_symmetry(true, irreducible_sector);
+#if __has_include(<gdla/contractions/detail/periodic_gw_stars.hpp>)
+                                if (periodic_gdla && use_gf_symmetry &&
+                                    mf.get_n_spins() == 1 && mf.get_n_spinor() == 1 &&
+                                    atbasis_abf.has_l_shells() && atbasis_wfc.has_l_shells())
+                                {
+                                    const auto allowed =
+                                        gw_x_symmetry_operations(mf, symmetry_context,
+                                                                 pbc.kfrac_list);
+                                    gw_gdla_real->set_x_stars(
+                                        gdla_x_stars(comm_h.comm, symmetry_context, atbasis_abf,
+                                                     atbasis_wfc, pbc.period_array, allowed));
+                                }
+#endif
+                            }
+                            printf_comm_root(
+                                comm_h, "Thermal LibGDLA %s CWCG backend=%s (scalar=real)\n",
+                                periodic_gdla ? "periodic" : "Gamma",
+                                gdla_contraction_device(use_gpu));
+                        }
+                        else
+                        {
+                            gw_gdla_cplx.emplace(atom_nw, naux);
+                            gw_gdla_cplx->use_gpu(use_gpu);
+                            gw_gdla_cplx->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array,
+                                                       libri_period);
+                            std::map<int, std::map<std::pair<int, std::array<int, 3>>,
+                                                   RI::Tensor<cplxdb>>> cs;
+                            for (const auto &[i, jrmap] : lri_cs.data_libri)
+                                for (const auto &[jr, c] : jrmap)
+                                    cs[i][jr] = RI::Global_Func::convert<cplxdb>(c);
+                            gw_gdla_cplx->set_Cs(cs, libri_threshold_C);
+                            if (use_rspace_symmetry)
+                                gw_gdla_cplx->set_symmetry(true, irreducible_sector);
+                            printf_comm_root(
+                                comm_h, "Thermal LibGDLA %s CWCG backend=%s (scalar=complex)\n",
+                                periodic_gdla ? "periodic" : "Gamma",
+                                gdla_contraction_device(use_gpu));
+                        }
+                        use_gdla_gw = true;
+                    }
+                }
+#endif
+                if (!use_gdla_gw)
+                {
+                    if (use_real_gw)
+                    {
+                        gw_real.emplace();
+                        if (use_gpu && !configure_libri_contraction_device(
+                                           gw_real->lri, atbasis_wfc.get_atom_nb_map<int>(), true))
+                            throw std::runtime_error(
+                                "thermal GPU contraction requires LIBRPA_USE_LIBRI_GPU");
+                        printf_comm_root(comm_h, "Thermal LibRI CWCG backend=%s (scalar=real)\n",
+                                         use_gpu ? "GPU" : "CPU");
+                        gw_real->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array,
+                                              libri_period);
+                        gw_real->set_symmetry(false, {});
+                        if (use_rspace_symmetry)
+                            gw_real->lri.filter_atom =
+                                std::make_shared<
+                                    LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, double>>(
+                                    gw_real->lri.period, irreducible_sector);
+                        gw_real->set_Cs(lri_cs.data_libri, libri_threshold_C);
+                    }
+                    else
+                    {
+                        gw_cplx.emplace();
+                        if (use_gpu && !configure_libri_contraction_device(
+                                           gw_cplx->lri, atbasis_wfc.get_atom_nb_map<int>(), true))
+                            throw std::runtime_error(
+                                "thermal GPU contraction requires LIBRPA_USE_LIBRI_GPU");
+                        printf_comm_root(comm_h, "Thermal LibRI CWCG backend=%s (scalar=complex)\n",
+                                         use_gpu ? "GPU" : "CPU");
+                        gw_cplx->set_parallel(comm_h.comm, atoms_pos, pbc.latvec_array,
+                                              libri_period);
+                        gw_cplx->set_symmetry(false, {});
+                        if (use_rspace_symmetry)
+                            gw_cplx->lri.filter_atom =
+                                std::make_shared<
+                                    LibriOutputOnlySymmetryFilter<int, std::array<int, 3>, cplxdb>>(
+                                    gw_cplx->lri.period, irreducible_sector);
+                        std::map<int, std::map<std::pair<int, std::array<int, 3>>,
+                                               RI::Tensor<cplxdb>>> cs;
+                        for (const auto &[i, jrmap] : lri_cs.data_libri)
+                            for (const auto &[jr, c] : jrmap)
+                                cs[i][jr] = RI::Global_Func::convert<cplxdb>(c);
+                        gw_cplx->set_Cs(cs, libri_threshold_C);
+                    }
+                }
+                solver_initialized = true;
+            }
+#ifdef LIBRPA_USE_LIBGDLA
+            if (use_gdla_gw)
+            {
+                if (use_real_gw)
+                    process_time_group(*gw_gdla_real, 0.0, std::true_type{}, time_group,
+                                       std::move(wc_tau_r));
+                else
+                    process_time_group(*gw_gdla_cplx, cplxdb{}, std::true_type{}, time_group,
+                                       std::move(wc_tau_r));
+                return;
+            }
+#endif
+            if (use_real_gw)
+                process_time_group(*gw_real, 0.0, std::false_type{}, time_group,
+                                   std::move(wc_tau_r));
+            else
+                process_time_group(*gw_cplx, cplxdb{}, std::false_type{}, time_group,
+                                   std::move(wc_tau_r));
+        },
+        wc_positive_even_only);
     return result;
 #endif
 }

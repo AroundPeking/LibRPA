@@ -187,7 +187,9 @@ public:
     ThermalSigcRspace build_thermal_spacetime(
         const AtomicBasis &atbasis_abf, const Cs_LRI &lri_cs,
         std::map<double, std::map<Vector3_Order<double>, Matz>> wc_freq_q, const ArrayDesc &ad_wc,
-        const ThermalGWTransform &transform) const;
+        const ThermalGWTransform &transform, bool use_gpu = false,
+        bool wc_positive_even_only = false,
+        LibrpaParallelRouting parallel_routing = LIBRPA_ROUTING_LIBRI) const;
 
     //! Build the real-space correlation self-energy matrix on imaginary frequencies with space-time
     //! method using LibRI

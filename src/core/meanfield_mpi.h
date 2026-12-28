@@ -191,4 +191,23 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> get_gf_cplx_imagtimes_Rs_kb
     const KPointBlacsParallelContext &kblacs_ctxt, const ArrayDesc &desc_wfc, const ArrayDesc &desc_dm,
     const std::vector<bool> &band_mask = {});
 
+// Collectively validate and agree on opt-in tetrahedron environment switches
+// across all ranks in comm_h before entering any conditional collective.
+bool collective_tetrahedron_full_gw_requested(const MpiCommHandler &comm_h);
+bool collective_tetrahedron_source_g_requested(const MpiCommHandler &comm_h);
+
+// Certify collectively that scalar finite-temperature G(R, tau) is strictly real
+// across every R in pbc.Rlist and every tau in all_taus via exact k/-k degenerate
+// spectral-projector time-reversal pairing.
+bool thermal_gf_all_times_are_real(
+    const MpiCommHandler &comm_h,
+    const MeanField &mf,
+    const PeriodicBoundaryData &pbc,
+    const SymmetryContext &symmetry_context,
+    bool use_symmetry_context,
+    const AtomicBasis &atbasis_wfc,
+    const std::vector<Vector3_Order<double>> &kfrac_list,
+    const std::vector<double> &all_taus,
+    const std::vector<bool> &band_mask = {});
+
 }  // namespace librpa_int

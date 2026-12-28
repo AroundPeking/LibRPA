@@ -520,6 +520,9 @@ if(LIBRPA_USE_LIBRI)
   config_test(test_thermal_gw_spacetime 1)
   config_test(test_thermal_sigc_symmetry 1)
   config_test(test_thermal_sigc_symmetry_api 1)
+  if(LIBRPA_USE_LIBGDLA)
+    target_compile_definitions(test_thermal_sigc_symmetry_api PRIVATE LIBRPA_USE_LIBGDLA)
+  endif()
   add_test(NAME test_thermal_sigc_symmetry_api_mpi4
     COMMAND mpirun -np 4 $<TARGET_FILE:test_thermal_sigc_symmetry_api>)
   add_test(NAME test_thermal_sigc_symmetry_mpi4
