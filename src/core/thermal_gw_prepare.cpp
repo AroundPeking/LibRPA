@@ -17,7 +17,7 @@ bool finite(cplxdb value) { return std::isfinite(value.real()) && std::isfinite(
 auto find_frequency(const ThermalWcQMap &wc, double target)
 {
     auto found = wc.lower_bound(target);
-    const double tolerance = 1e-12 * std::max(1.0, std::abs(target));
+    const double tolerance = target == 0.0 ? 0.0 : 1e-12 * std::abs(target);
     if (found != wc.end() && std::abs(found->first - target) <= tolerance) return found;
     if (found != wc.begin())
     {
@@ -34,9 +34,10 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
                                  const ArrayDesc &output_desc,
                                  const std::map<Vector3_Order<double>, ComplexMatrix> *sinvS,
                                  const SymmetryQPointView *qpoints, const SymmetryContext *symmetry,
-                                 const AtomicBasis *full_basis)
+                                 const AtomicBasis *full_basis, bool *positive_hermitian_out)
 {
     comm_h.check_initialized();
+    if (positive_hermitian_out) *positive_hermitian_out = false;
     const auto frequencies = transform.get_bosonic_frequencies_ha();
     const bool restore_q =
         qpoints && qpoints->restore_mode == SymmetryQPointRestoreMode::FULL_CRYSTAL;
@@ -106,9 +107,23 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
     ArrayDesc u_desc(input_desc.ictxt());
     if (sinvS)
         u_desc.init(input_desc.m(), output_desc.m(), input_desc.mb(), output_desc.nb(), 0, 0);
+    const auto is_identity_matrix = [](const ComplexMatrix &m) -> bool
+    {
+        if (m.nr != m.nc) return false;
+        for (int i = 0; i < m.nr; ++i)
+            for (int j = 0; j < m.nc; ++j)
+            {
+                const cplxdb target = (i == j) ? cplxdb{1.0, 0.0} : cplxdb{0.0, 0.0};
+                if (m(i, j) != target) return false;
+            }
+        return true;
+    };
     ThermalWcQMap result;
     std::set<double> positive;
     for (double frequency : frequencies) positive.insert(std::abs(frequency));
+    const bool allow_omit_negative = (positive_hermitian_out != nullptr);
+    bool all_positive_hermitian = true;
+    std::vector<double> omitted_positive_freqs;
     for (double frequency : positive)
     {
         const auto &row = find_frequency(positive_wc, frequency)->second;
@@ -118,7 +133,9 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
             auto w = row.at(q).copy();
             if (w.is_row_major()) w.swap_to_col_major();
             Matz unfolded;
-            if (sinvS)
+            if (sinvS && !(input_desc.m() == output_desc.m() &&
+                           input_desc.mb() == output_desc.mb() &&
+                           is_identity_matrix(sinvS->at(q))))
             {
                 auto u = init_local_mat<cplxdb>(u_desc, MAJOR::COL);
                 const auto &global_u = sinvS->at(q);
@@ -139,9 +156,57 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
                 unfolded = std::move(w);
             unfolded_row[q] = std::move(unfolded);
         }
+
+        // Check Hermiticity elementwise with dual relative+absolute bounds across every
+        // representative q-point so neither another q-point nor a large diagonal entry
+        // within the same block can mask a non-Hermitian component. Keep ScaLAPACK
+        // pgeadd_f collective across all q-points before reducing one boolean int.
+        bool freq_hermitian = false;
+        if (frequency > 0)
+        {
+            int freq_hermitian_local = 1;
+            for (std::size_t iq = 0; iq < input_q.size(); ++iq)
+            {
+                const auto &value = unfolded_row.at(input_q[iq]);
+                auto adjoint = init_local_mat<cplxdb>(output_desc, MAJOR::COL);
+                ScalapackConnector::pgeadd_f('C', output_desc.m(), output_desc.n(), 1.0,
+                                             value.ptr(), 1, 1, output_desc.desc, 0.0,
+                                             adjoint.ptr(), 1, 1, output_desc.desc);
+                if (freq_hermitian_local && value.size() > 0)
+                {
+                    const cplxdb *v_ptr = value.ptr();
+                    const cplxdb *a_ptr = adjoint.ptr();
+                    for (std::size_t i = 0; i < value.size(); ++i)
+                    {
+                        const double d = std::abs(a_ptr[i] - v_ptr[i]);
+                        if (d > 1.0e-12 * std::abs(v_ptr[i]) + 1.0e-15 || d > 1.0e-12)
+                        {
+                            freq_hermitian_local = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+            MPI_Allreduce(MPI_IN_PLACE, &freq_hermitian_local, 1, MPI_INT, MPI_MIN, comm_h.comm);
+            freq_hermitian = (freq_hermitian_local != 0);
+        }
+
         if (restore_q)
             unfolded_row = restore_symmetry_dense_wq_map(unfolded_row, pbc, *qpoints, *symmetry,
                                                          *full_basis, output_desc);
+
+        if (frequency > 0 && !freq_hermitian && all_positive_hermitian)
+        {
+            all_positive_hermitian = false;
+            if (allow_omit_negative)
+            {
+                for (const double prev_freq : omitted_positive_freqs)
+                    for (const auto &q : pbc.klist_full)
+                        result[-prev_freq][q] = result.at(prev_freq).at(q).copy();
+                omitted_positive_freqs.clear();
+            }
+        }
+
         for (const auto &q : pbc.klist_full)
         {
             auto block = unfolded_row.find(q);
@@ -158,15 +223,27 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
             result[frequency][q] = std::move(block->second);
             if (frequency > 0)
             {
-                auto adjoint = init_local_mat<cplxdb>(output_desc, MAJOR::COL);
+                if (allow_omit_negative && all_positive_hermitian)
+                    continue;
                 const auto &value = result.at(frequency).at(q);
-                ScalapackConnector::pgeadd_f('C', output_desc.m(), output_desc.n(), 1.0,
-                                             value.ptr(), 1, 1, output_desc.desc, 0.0,
-                                             adjoint.ptr(), 1, 1, output_desc.desc);
-                result[-frequency][q] = std::move(adjoint);
+                if (freq_hermitian)
+                {
+                    result[-frequency][q] = value.copy();
+                }
+                else
+                {
+                    auto adjoint = init_local_mat<cplxdb>(output_desc, MAJOR::COL);
+                    ScalapackConnector::pgeadd_f('C', output_desc.m(), output_desc.n(), 1.0,
+                                                 value.ptr(), 1, 1, output_desc.desc, 0.0,
+                                                 adjoint.ptr(), 1, 1, output_desc.desc);
+                    result[-frequency][q] = std::move(adjoint);
+                }
             }
         }
+        if (frequency > 0 && allow_omit_negative && all_positive_hermitian)
+            omitted_positive_freqs.push_back(frequency);
     }
+    if (positive_hermitian_out) *positive_hermitian_out = all_positive_hermitian;
     return result;
 }
 }  // namespace librpa_int
