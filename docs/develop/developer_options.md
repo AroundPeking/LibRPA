@@ -84,6 +84,10 @@ additionally check that all ranks agree before MPI communication.
 | `wing_gpu` | `true` | Batched device contraction for head/wing paths. |
 | `headwing_fast_full_bz` | `true` | Fast exact full-BZ head/wing contraction. |
 | `exx_gpu` | `true` | Device execution of the LibGDLA EXX contraction. |
+| `sigc_ks_fast` | `true` | Frequency-distributed dense BLAS R-to-k Fourier transform and OpenMP AO-to-KS projection for serial-eigenvector `Sigma_c` (`n_aos <= 1024`, `n_bands <= 1024`). |
+| `chi0_q_batch_auto` | `true` | Automatic batched dense-panel R-to-q Fourier transform and ABF shrink/unfold for scalar `chi0` and `Wc`. |
+| `chi0_q_batch_auto_gpu` | `true` | Device execution of automatic `chi0_q_batch_auto` projection products when `use_gpu` is active. |
+| `wc_q_pool` | `true` | Automatic 1x1 per-rank q-group pool parallelism in `compute_Wc_freq_q` when multiple non-Gamma q-points fit on a single rank (`n_abf <= 1024`). |
 | `direct_chi0_bandpair_diag` | `false` | Direct band-pair chi0 diagnostic. |
 | `direct_chi0_bandpair_vertex_export` | `false` | Export the direct band-pair vertex. |
 | `direct_chi0_bandpair_tetra_diag` | `false` | Tetrahedron quadrature inside the direct band-pair diagnostic. |

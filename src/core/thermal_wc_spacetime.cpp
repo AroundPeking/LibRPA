@@ -469,7 +469,8 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     std::map<double, std::map<Vector3_Order<double>, Matz>>& Wc_freq_q,
     const PeriodicBoundaryData& pbc, const ThermalGWTransform& transform,
     const std::vector<Vector3_Order<int>>& rlist, const ThermalWcGroupedTimeConsumer& consume,
-    const bool positive_even_only, const bool group_identical_times)
+    const bool positive_even_only, const bool group_identical_times,
+    const ArrayDesc* ad_Wc)
 {
     std::exception_ptr error;
     std::vector<double> frequencies;
@@ -540,20 +541,43 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
                 break;
             }
             if (matrix_size == 0) continue;
+            std::vector<double> r_max(static_cast<std::size_t>(std::max(0, rows)), 0.0);
+            std::vector<double> c_max(static_cast<std::size_t>(std::max(0, columns)), 0.0);
             for (std::size_t iq = 0; iq < n_q && all_even_local; ++iq)
             {
                 const auto& q = pbc.klist_full[iq];
                 const auto& m_neg = it_neg->second.at(q);
                 const auto& m_pos = it_pos->second.at(q);
-                const cplxdb* p_neg = m_neg.ptr();
-                const cplxdb* p_pos = m_pos.ptr();
-                for (std::size_t idx = 0; idx < matrix_size; ++idx)
+                std::fill(r_max.begin(), r_max.end(), 0.0);
+                std::fill(c_max.begin(), c_max.end(), 0.0);
+                for (int r = 0; r < rows; ++r)
                 {
-                    const double d = std::abs(p_neg[idx] - p_pos[idx]);
-                    if (d > 1.0e-13 * std::abs(p_pos[idx]) + 1.0e-15 || d > 1.0e-12)
+                    for (int c = 0; c < columns; ++c)
                     {
-                        all_even_local = 0;
-                        break;
+                        const double s = std::max(std::abs(m_pos(r, c)), std::abs(m_neg(r, c)));
+                        if (s > r_max[static_cast<std::size_t>(r)])
+                            r_max[static_cast<std::size_t>(r)] = s;
+                        if (s > c_max[static_cast<std::size_t>(c)])
+                            c_max[static_cast<std::size_t>(c)] = s;
+                    }
+                }
+                for (int r = 0; r < rows && all_even_local; ++r)
+                {
+                    const double rm = r_max[static_cast<std::size_t>(r)];
+                    for (int c = 0; c < columns; ++c)
+                    {
+                        const cplxdb vp = m_pos(r, c);
+                        const cplxdb vn = m_neg(r, c);
+                        const double d = std::abs(vn - vp);
+                        const double rc_scale =
+                            std::sqrt(rm * c_max[static_cast<std::size_t>(c)]);
+                        const double scale =
+                            std::max(1.0, std::max(std::max(std::abs(vp), std::abs(vn)), rc_scale));
+                        if (d > 1.0e-12 * scale)
+                        {
+                            all_even_local = 0;
+                            break;
+                        }
                     }
                 }
             }
@@ -620,6 +644,29 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
         for (std::size_t it = 0; it < n_times; ++it)
             for (std::size_t m = 0; m < n_unique; ++m)
                 bosonic_folded[it * n_unique + m] = bosonic(it, m);
+    }
+
+    // An even-folded bosonic transform B(tau, +iw_m) + B(tau, -iw_m) is analytically real for
+    // cosine/IR kernels, whereas complex SVD pseudoinverses (e.g. sparse-ir) leave ~1e-14 *
+    // ||B_row||_inf imaginary rounding noise across the row, including on low-frequency columns
+    // where |Re B| ~ 1/beta << ||B_row||_inf. Certify whether every row of bosonic_folded is real
+    // relative to its own real amplitude, and strip SVD rounding noise when even-folded.
+    bool b_all_real = (n_unique > 0);
+    for (std::size_t it = 0; it < n_times && b_all_real; ++it)
+    {
+        double row_max_re = 0.0;
+        double row_max_im = 0.0;
+        for (std::size_t u = 0; u < n_unique; ++u)
+        {
+            const cplxdb c = bosonic_folded[it * n_unique + u];
+            row_max_re = std::max(row_max_re, std::abs(c.real()));
+            row_max_im = std::max(row_max_im, std::abs(c.imag()));
+        }
+        if (row_max_im > 1.0e-12 * row_max_re) b_all_real = false;
+    }
+    if (use_even_folding && b_all_real)
+    {
+        for (cplxdb& c : bosonic_folded) c = cplxdb{c.real(), 0.0};
     }
 
     const bool use_tetra =
@@ -769,13 +816,13 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     // and collect per-frequency global max |Re|, |Im|, |abs| to certify realness and time-row
     // equivalence directly on the transformed output amplitude.
     const std::size_t n_r = rlist.size();
-    std::vector<const cplxdb*> freq_ptrs(n_unique * n_r, nullptr);
+    std::vector<cplxdb*> freq_ptrs(n_unique * n_r, nullptr);
     for (std::size_t u = 0; u < n_unique; ++u)
     {
         auto it_f = frequency_r.find(unique_freqs[u]);
         if (it_f == frequency_r.end())
             throw std::logic_error("thermal Wc missing resident R-space frequency");
-        const auto& rmap = it_f->second;
+        auto& rmap = it_f->second;
         if (matrix_size > 0)
         {
             for (std::size_t ir = 0; ir < n_r; ++ir)
@@ -786,7 +833,85 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     // Per-frequency stats layout: [3*u + 0] = max|Re|, [3*u + 1] = max|Im|, [3*u + 2] = max|abs|.
     constexpr std::size_t kIntMax = static_cast<std::size_t>(std::numeric_limits<int>::max());
     const bool stats_fit_int = (n_unique <= kIntMax / 3);
+    const std::size_t rows_sz = static_cast<std::size_t>(std::max(0, rows));
+    const std::size_t cols_sz = static_cast<std::size_t>(std::max(0, columns));
+
+    // When a 2D BLACS descriptor is supplied, off-diagonal process-grid ranks own zero global
+    // diagonal blocks; reduce global row/column maxima collectively across comm_h so Cauchy-Schwarz
+    // scaling is identical to single-rank execution while staying safe on zero-local-size ranks.
+    int desc_vote_min = -1;
+    int desc_vote_max = -1;
+    int desc_m_max = 0;
+    int desc_n_max = 0;
+    int local_m = 0;
+    int local_n = 0;
+    if (ad_Wc != nullptr)
+    {
+        if (ad_Wc->initialized())
+        {
+            bool indices_valid = ad_Wc->m() > 0 && ad_Wc->n() > 0 && ad_Wc->m_loc() == rows &&
+                                 ad_Wc->n_loc() == columns;
+            for (int i = 0; i < rows && indices_valid; ++i)
+            {
+                const int gr = ad_Wc->indx_l2g_r(i);
+                if (gr < 0 || gr >= ad_Wc->m()) indices_valid = false;
+            }
+            for (int j = 0; j < columns && indices_valid; ++j)
+            {
+                const int gc = ad_Wc->indx_l2g_c(j);
+                if (gc < 0 || gc >= ad_Wc->n()) indices_valid = false;
+            }
+            if (indices_valid)
+            {
+                desc_vote_min = 1;
+                desc_vote_max = 1;
+                local_m = ad_Wc->m();
+                local_n = ad_Wc->n();
+                desc_m_max = local_m;
+                desc_n_max = local_n;
+            }
+        }
+        else if (rows == 0 && columns == 0)
+        {
+            desc_vote_min = 0;
+            desc_vote_max = 0;
+        }
+    }
+    comm_h.allreduce(MPI_IN_PLACE, &desc_vote_min, 1, MPI_MIN);
+    comm_h.allreduce(MPI_IN_PLACE, &desc_vote_max, 1, MPI_MAX);
+    comm_h.allreduce(MPI_IN_PLACE, &desc_m_max, 1, MPI_MAX);
+    comm_h.allreduce(MPI_IN_PLACE, &desc_n_max, 1, MPI_MAX);
+    int dim_match =
+        ((local_m == 0 || local_m == desc_m_max) && (local_n == 0 || local_n == desc_n_max)) ? 1
+                                                                                              : 0;
+    comm_h.allreduce(MPI_IN_PLACE, &dim_match, 1, MPI_MIN);
+    const bool has_global_desc =
+        (desc_vote_min >= 0 && desc_vote_max == 1 && dim_match == 1 && desc_m_max > 0 &&
+         desc_n_max > 0);
+
+    const std::size_t glob_rows_sz =
+        has_global_desc ? static_cast<std::size_t>(desc_m_max) : rows_sz;
+    const std::size_t glob_cols_sz =
+        has_global_desc ? static_cast<std::size_t>(desc_n_max) : cols_sz;
+    std::vector<std::size_t> row_g(rows_sz);
+    std::vector<std::size_t> col_g(cols_sz);
+    for (std::size_t r = 0; r < rows_sz; ++r)
+        row_g[r] = has_global_desc
+                       ? static_cast<std::size_t>(ad_Wc->indx_l2g_r(static_cast<int>(r)))
+                       : r;
+    for (std::size_t c = 0; c < cols_sz; ++c)
+        col_g[c] = has_global_desc
+                       ? static_cast<std::size_t>(ad_Wc->indx_l2g_c(static_cast<int>(c)))
+                       : c;
+
+    const std::size_t nu_denom = std::max<std::size_t>(1, n_unique);
+    const bool rc_stats_fit_int =
+        stats_fit_int && glob_rows_sz <= kIntMax / nu_denom && glob_cols_sz <= kIntMax / nu_denom;
     std::vector<double> freq_stats(stats_fit_int ? 3 * n_unique : 0, 0.0);
+    std::vector<double> freq_row_max(rc_stats_fit_int ? n_unique * glob_rows_sz : 0, 0.0);
+    std::vector<double> freq_col_max(rc_stats_fit_int ? n_unique * glob_cols_sz : 0, 0.0);
+    std::vector<double> peak_row_max_re(rc_stats_fit_int ? glob_rows_sz : 0, 0.0);
+    std::vector<double> peak_col_max_re(rc_stats_fit_int ? glob_cols_sz : 0, 0.0);
     if (stats_fit_int && matrix_size > 0)
     {
         for (std::size_t u = 0; u < n_unique; ++u)
@@ -794,15 +919,102 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
             double max_re = 0.0;
             double max_im = 0.0;
             double max_ab = 0.0;
-#pragma omp parallel for schedule(static) reduction(max : max_re, max_im, max_ab)
-            for (std::size_t ir = 0; ir < n_r; ++ir)
+            double* u_rmax = rc_stats_fit_int ? (freq_row_max.data() + u * glob_rows_sz) : nullptr;
+            double* u_cmax = rc_stats_fit_int ? (freq_col_max.data() + u * glob_cols_sz) : nullptr;
+#pragma omp parallel
             {
-                const cplxdb* p = freq_ptrs[u * n_r + ir];
-                for (std::size_t k = 0; k < matrix_size; ++k)
+                std::vector<double> thr_rmax(rc_stats_fit_int ? rows_sz : 0, 0.0);
+                std::vector<double> thr_cmax(rc_stats_fit_int ? cols_sz : 0, 0.0);
+                std::vector<double> thr_rmax_re(rc_stats_fit_int ? rows_sz : 0, 0.0);
+                std::vector<double> thr_cmax_re(rc_stats_fit_int ? cols_sz : 0, 0.0);
+                double thr_re = 0.0, thr_im = 0.0, thr_ab = 0.0;
+#pragma omp for schedule(static)
+                for (std::size_t ir = 0; ir < n_r; ++ir)
                 {
-                    max_re = std::max(max_re, std::abs(p[k].real()));
-                    max_im = std::max(max_im, std::abs(p[k].imag()));
-                    max_ab = std::max(max_ab, std::abs(p[k]));
+                    const cplxdb* p = freq_ptrs[u * n_r + ir];
+                    if (major == COL)
+                    {
+                        for (std::size_t c = 0; c < cols_sz; ++c)
+                        {
+                            double cm = rc_stats_fit_int ? thr_cmax[c] : 0.0;
+                            double cm_re = rc_stats_fit_int ? thr_cmax_re[c] : 0.0;
+                            const cplxdb* col_p = p + c * rows_sz;
+                            for (std::size_t r = 0; r < rows_sz; ++r)
+                            {
+                                const cplxdb val = col_p[r];
+                                const double re = std::abs(val.real());
+                                const double im = std::abs(val.imag());
+                                const double ab = std::abs(val);
+                                if (re > thr_re) thr_re = re;
+                                if (im > thr_im) thr_im = im;
+                                if (ab > thr_ab) thr_ab = ab;
+                                if (rc_stats_fit_int)
+                                {
+                                    if (ab > thr_rmax[r]) thr_rmax[r] = ab;
+                                    if (ab > cm) cm = ab;
+                                    if (re > thr_rmax_re[r]) thr_rmax_re[r] = re;
+                                    if (re > cm_re) cm_re = re;
+                                }
+                            }
+                            if (rc_stats_fit_int)
+                            {
+                                thr_cmax[c] = cm;
+                                thr_cmax_re[c] = cm_re;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (std::size_t r = 0; r < rows_sz; ++r)
+                        {
+                            double rm = rc_stats_fit_int ? thr_rmax[r] : 0.0;
+                            double rm_re = rc_stats_fit_int ? thr_rmax_re[r] : 0.0;
+                            const cplxdb* row_p = p + r * cols_sz;
+                            for (std::size_t c = 0; c < cols_sz; ++c)
+                            {
+                                const cplxdb val = row_p[c];
+                                const double re = std::abs(val.real());
+                                const double im = std::abs(val.imag());
+                                const double ab = std::abs(val);
+                                if (re > thr_re) thr_re = re;
+                                if (im > thr_im) thr_im = im;
+                                if (ab > thr_ab) thr_ab = ab;
+                                if (rc_stats_fit_int)
+                                {
+                                    if (ab > rm) rm = ab;
+                                    if (ab > thr_cmax[c]) thr_cmax[c] = ab;
+                                    if (re > rm_re) rm_re = re;
+                                    if (re > thr_cmax_re[c]) thr_cmax_re[c] = re;
+                                }
+                            }
+                            if (rc_stats_fit_int)
+                            {
+                                thr_rmax[r] = rm;
+                                thr_rmax_re[r] = rm_re;
+                            }
+                        }
+                    }
+                }
+#pragma omp critical
+                {
+                    if (thr_re > max_re) max_re = thr_re;
+                    if (thr_im > max_im) max_im = thr_im;
+                    if (thr_ab > max_ab) max_ab = thr_ab;
+                    if (rc_stats_fit_int)
+                    {
+                        for (std::size_t r = 0; r < rows_sz; ++r)
+                        {
+                            if (thr_rmax[r] > u_rmax[row_g[r]]) u_rmax[row_g[r]] = thr_rmax[r];
+                            if (thr_rmax_re[r] > peak_row_max_re[row_g[r]])
+                                peak_row_max_re[row_g[r]] = thr_rmax_re[r];
+                        }
+                        for (std::size_t c = 0; c < cols_sz; ++c)
+                        {
+                            if (thr_cmax[c] > u_cmax[col_g[c]]) u_cmax[col_g[c]] = thr_cmax[c];
+                            if (thr_cmax_re[c] > peak_col_max_re[col_g[c]])
+                                peak_col_max_re[col_g[c]] = thr_cmax_re[c];
+                        }
+                    }
                 }
             }
             freq_stats[3 * u + 0] = max_re;
@@ -813,62 +1025,190 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     if (!freq_stats.empty())
         comm_h.allreduce(MPI_IN_PLACE, freq_stats.data(), static_cast<int>(freq_stats.size()),
                          MPI_MAX);
-
-    bool all_slices_real = stats_fit_int;
-    bool need_direct_slice_real_check = false;
-    for (std::size_t it = 0; it < n_times && all_slices_real; ++it)
+    if (has_global_desc && rc_stats_fit_int)
     {
-        double im_bound = 0.0;
-        double term_sum = 0.0;
-        for (std::size_t u = 0; u < n_unique; ++u)
-        {
-            const cplxdb c = bosonic_folded[it * n_unique + u];
-            im_bound += std::abs(c.real()) * freq_stats[3 * u + 1] +
-                        std::abs(c.imag()) * freq_stats[3 * u + 0];
-            term_sum += std::abs(c) * freq_stats[3 * u + 2];
-        }
-        if (im_bound > 1.0e-12 * term_sum + 1.0e-15 || im_bound > 1.0e-12)
-        {
-            if (im_bound <= 1.0e-11 * term_sum + 1.0e-15)
-                need_direct_slice_real_check = true;
-            else
-            {
-                all_slices_real = false;
-                break;
-            }
-        }
+        if (!freq_row_max.empty())
+            comm_h.allreduce(MPI_IN_PLACE, freq_row_max.data(),
+                             static_cast<int>(freq_row_max.size()), MPI_MAX);
+        if (!freq_col_max.empty())
+            comm_h.allreduce(MPI_IN_PLACE, freq_col_max.data(),
+                             static_cast<int>(freq_col_max.size()), MPI_MAX);
+        if (!peak_row_max_re.empty())
+            comm_h.allreduce(MPI_IN_PLACE, peak_row_max_re.data(),
+                             static_cast<int>(peak_row_max_re.size()), MPI_MAX);
+        if (!peak_col_max_re.empty())
+            comm_h.allreduce(MPI_IN_PLACE, peak_col_max_re.data(),
+                             static_cast<int>(peak_col_max_re.size()), MPI_MAX);
     }
-    if (all_slices_real && need_direct_slice_real_check)
+
+    // First check whether both the folded bosonic operator B(tau, u) and the R-space frequency
+    // response Wc(R, iw_u) are individually real before B(tau -> 0, iw_max) (which can be ~1e2 in
+    // sparse-ir while 1/beta ~ 1e-3) amplifies ~1e-15 * ||V|| high-frequency dielectric-inversion
+    // rounding noise by ~1e5. When both factors are certified real, clear the residual frequency-
+    // space imaginary rounding noise; otherwise fall back to checking the transformed tau slices.
+    double max_freq_re = 0.0;
+    double max_freq_im = 0.0;
+    for (std::size_t u = 0; u < n_unique; ++u)
     {
-        int all_real_local = 1;
-        if (matrix_size > 0)
+        max_freq_re = std::max(max_freq_re, freq_stats[3 * u + 0]);
+        max_freq_im = std::max(max_freq_im, freq_stats[3 * u + 1]);
+    }
+    bool all_slices_real = false;
+    if (stats_fit_int && b_all_real)
+    {
+        int freq_real_local = 1;
+        if (max_freq_im > 0.0 && matrix_size > 0)
         {
-            for (std::size_t it = 0; it < n_times && all_real_local; ++it)
+            for (std::size_t u = 0; u < n_unique && freq_real_local; ++u)
             {
-                const cplxdb* row_coeffs = bosonic_folded.data() + it * n_unique;
-                int slice_bad = 0;
-#pragma omp parallel for schedule(static) reduction(| : slice_bad)
+                if (freq_stats[3 * u + 1] == 0.0) continue;
+                int freq_bad = 0;
+#pragma omp parallel for schedule(static) reduction(| : freq_bad)
                 for (std::size_t ir = 0; ir < n_r; ++ir)
                 {
-                    if (slice_bad) continue;
+                    if (freq_bad) continue;
+                    const cplxdb* p = freq_ptrs[u * n_r + ir];
                     for (std::size_t k = 0; k < matrix_size; ++k)
                     {
-                        cplxdb acc{0.0, 0.0};
-                        for (std::size_t u = 0; u < n_unique; ++u)
-                            acc += row_coeffs[u] * freq_ptrs[u * n_r + ir][k];
-                        const double im = std::abs(acc.imag());
-                        if (im > 1.0e-12 * std::abs(acc.real()) + 1.0e-15 || im > 1.0e-12)
+                        const std::size_t r = (major == COL) ? (k % rows_sz) : (k / cols_sz);
+                        const std::size_t c = (major == COL) ? (k / rows_sz) : (k % cols_sz);
+                        const cplxdb val = p[k];
+                        const double im = std::abs(val.imag());
+                        // Use peak-across-frequency real row/column Cauchy-Schwarz scale with the
+                        // library's 1e-10 q-star symmetry-unfolding relative tolerance (epsilon.cpp
+                        // validate_dense_wc_real_residual), so both ~1e-12 RSH/q-mesh unfolding
+                        // residuals and decayed high-frequency modes stay bounded per channel
+                        // without masking intra-block mixed-scale counterexamples.
+                        const double rc_peak =
+                            rc_stats_fit_int
+                                ? std::sqrt(peak_row_max_re[row_g[r]] * peak_col_max_re[col_g[c]])
+                                : 0.0;
+                        const double chan_scale = std::max(std::abs(val.real()), rc_peak);
+                        const double tol = std::max(1.0e-10 * chan_scale, 5.0e-14 * max_freq_re);
+                        if (im > tol)
                         {
-                            slice_bad = 1;
+                            freq_bad = 1;
                             break;
                         }
                     }
                 }
-                if (slice_bad) all_real_local = 0;
+                if (freq_bad) freq_real_local = 0;
             }
         }
-        comm_h.allreduce(MPI_IN_PLACE, &all_real_local, 1, MPI_MIN);
-        all_slices_real = (all_real_local != 0);
+        comm_h.allreduce(MPI_IN_PLACE, &freq_real_local, 1, MPI_MIN);
+        if (freq_real_local != 0)
+        {
+            all_slices_real = true;
+            if (max_freq_im > 0.0 && matrix_size > 0)
+            {
+                const std::size_t total_blocks = n_unique * n_r;
+#pragma omp parallel for schedule(static)
+                for (std::size_t blk = 0; blk < total_blocks; ++blk)
+                {
+                    cplxdb* p = freq_ptrs[blk];
+                    for (std::size_t k = 0; k < matrix_size; ++k)
+                        p[k] = cplxdb{p[k].real(), 0.0};
+                }
+                for (std::size_t u = 0; u < n_unique; ++u)
+                {
+                    freq_stats[3 * u + 1] = 0.0;
+                    freq_stats[3 * u + 2] = freq_stats[3 * u + 0];
+                }
+            }
+        }
+    }
+
+    if (!all_slices_real && stats_fit_int)
+    {
+        all_slices_real = true;
+        bool need_direct_slice_real_check = false;
+        for (std::size_t it = 0; it < n_times; ++it)
+        {
+            double im_bound = 0.0;
+            double term_sum = 0.0;
+            for (std::size_t u = 0; u < n_unique; ++u)
+            {
+                const cplxdb c = bosonic_folded[it * n_unique + u];
+                im_bound += std::abs(c.real()) * freq_stats[3 * u + 1] +
+                            std::abs(c.imag()) * freq_stats[3 * u + 0];
+                term_sum += std::abs(c) * freq_stats[3 * u + 2];
+            }
+            if (im_bound > 1.0e-12 * term_sum || im_bound > 1.0e-12)
+            {
+                need_direct_slice_real_check = true;
+                break;
+            }
+        }
+        if (need_direct_slice_real_check)
+        {
+            int all_real_local = 1;
+            if (matrix_size > 0)
+            {
+                std::vector<double> r_it(rc_stats_fit_int ? glob_rows_sz : 0, 0.0);
+                std::vector<double> c_it(rc_stats_fit_int ? glob_cols_sz : 0, 0.0);
+                for (std::size_t it = 0; it < n_times && all_real_local; ++it)
+                {
+                    const cplxdb* row_coeffs = bosonic_folded.data() + it * n_unique;
+                    std::fill(r_it.begin(), r_it.end(), 0.0);
+                    std::fill(c_it.begin(), c_it.end(), 0.0);
+                    double real_term_sum = 0.0;
+                    for (std::size_t u = 0; u < n_unique; ++u)
+                    {
+                        const double cw = std::abs(row_coeffs[u]);
+                        real_term_sum += std::abs(row_coeffs[u].real()) * freq_stats[3 * u + 0];
+                        if (rc_stats_fit_int)
+                        {
+                            const double* u_rmax = freq_row_max.data() + u * glob_rows_sz;
+                            const double* u_cmax = freq_col_max.data() + u * glob_cols_sz;
+                            for (std::size_t r = 0; r < glob_rows_sz; ++r)
+                                r_it[r] += cw * u_rmax[r];
+                            for (std::size_t c = 0; c < glob_cols_sz; ++c)
+                                c_it[c] += cw * u_cmax[c];
+                        }
+                    }
+                    int slice_bad = 0;
+#pragma omp parallel for schedule(static) reduction(| : slice_bad)
+                    for (std::size_t ir = 0; ir < n_r; ++ir)
+                    {
+                        if (slice_bad) continue;
+                        for (std::size_t k = 0; k < matrix_size; ++k)
+                        {
+                            const std::size_t r = (major == COL) ? (k % rows_sz) : (k / cols_sz);
+                            const std::size_t c = (major == COL) ? (k / rows_sz) : (k % cols_sz);
+                            cplxdb acc{0.0, 0.0};
+                            double elem_scale = 0.0;
+                            for (std::size_t u = 0; u < n_unique; ++u)
+                            {
+                                const cplxdb v = freq_ptrs[u * n_r + ir][k];
+                                acc += row_coeffs[u] * v;
+                                elem_scale += std::abs(row_coeffs[u]) * std::abs(v);
+                            }
+                            const double im = std::abs(acc.imag());
+                            const double rc_scale =
+                                rc_stats_fit_int ? std::sqrt(r_it[row_g[r]] * c_it[col_g[c]])
+                                                 : 0.0;
+                            const double scale =
+                                std::max(std::max(std::abs(acc.real()), elem_scale),
+                                         std::max(rc_scale, 1.0e-3 * real_term_sum));
+                            if (im > 1.0e-11 * scale)
+                            {
+                                slice_bad = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (slice_bad) all_real_local = 0;
+                }
+            }
+            comm_h.allreduce(MPI_IN_PLACE, &all_real_local, 1, MPI_MIN);
+            all_slices_real = (all_real_local != 0);
+        }
+    }
+    if (group_identical_times && comm_h.is_root())
+    {
+        global::lib_printf_root(
+            "Thermal Wc R-space real check: max|Re|=%.3e max|Im|=%.3e b_real=%d -> real=%d\n",
+            max_freq_re, max_freq_im, b_all_real ? 1 : 0, all_slices_real ? 1 : 0);
     }
 
     // Group time slices with equivalent bosonic_folded rows, weighting row differences by
@@ -877,16 +1217,19 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     std::vector<std::vector<std::size_t>> time_groups;
     if (group_identical_times && stats_fit_int)
     {
-        double fermionic_scale = 1.0;
+        double fermionic_cond = 1.0;
         {
             const auto fermionic = transform.copy_fermionic_time_to_frequency();
+            double max_row_l1 = 0.0;
             for (int ifreq = 0; ifreq < fermionic.nr; ++ifreq)
             {
                 double row_l1 = 0.0;
                 for (int it = 0; it < fermionic.nc; ++it)
                     row_l1 += std::abs(fermionic(ifreq, it));
-                fermionic_scale = std::max(fermionic_scale, row_l1);
+                max_row_l1 = std::max(max_row_l1, row_l1);
             }
+            const double beta_scale = std::max(1.0, std::abs(transform.get_beta_ha_inv()));
+            fermionic_cond = std::max(1.0, max_row_l1 / beta_scale);
         }
         std::vector<char> assigned(n_times, 0);
         for (std::size_t it = 0; it < n_times; ++it)
@@ -897,7 +1240,7 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
             double row_max = 0.0;
             for (std::size_t u = 0; u < n_unique; ++u)
                 row_max = std::max(row_max, std::abs(bosonic_folded[it * n_unique + u]));
-            const double raw_tol = 1.0e-13 * std::max(1.0, row_max);
+            const double raw_tol = 1.0e-11 * std::max(1.0, row_max);
             for (std::size_t jt = it + 1; jt < n_times; ++jt)
             {
                 if (assigned[jt]) continue;
@@ -914,7 +1257,7 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
                     }
                     weighted_diff += d * freq_stats[3 * u + 2];
                 }
-                if (same && weighted_diff * fermionic_scale <= 1.0e-13)
+                if (same && weighted_diff * fermionic_cond <= 1.0e-9)
                 {
                     assigned[jt] = 1;
                     grp.push_back(jt);
@@ -998,7 +1341,8 @@ void thermal_Wc_freq_q_to_tau_R_stream(
     if (!consume)
     {
         thermal_Wc_freq_q_to_tau_R_stream_impl(comm_h, Wc_freq_q, pbc, transform, rlist,
-                                               ThermalWcGroupedTimeConsumer{}, false, false);
+                                               ThermalWcGroupedTimeConsumer{}, false, false,
+                                               nullptr);
         return;
     }
     const auto& times = transform.get_times();
@@ -1009,7 +1353,7 @@ void thermal_Wc_freq_q_to_tau_R_stream(
             const std::size_t idx = grp.front();
             consume(idx, times[idx], std::move(slice));
         },
-        false, false);
+        false, false, nullptr);
 }
 
 void thermal_Wc_freq_q_to_tau_R_stream_grouped(
@@ -1017,9 +1361,9 @@ void thermal_Wc_freq_q_to_tau_R_stream_grouped(
     std::map<double, std::map<Vector3_Order<double>, Matz>>& Wc_freq_q,
     const PeriodicBoundaryData& pbc, const ThermalGWTransform& transform,
     const std::vector<Vector3_Order<int>>& rlist, const ThermalWcGroupedTimeConsumer& consume,
-    const bool positive_even_only)
+    const bool positive_even_only, const ArrayDesc* ad_Wc)
 {
     thermal_Wc_freq_q_to_tau_R_stream_impl(comm_h, Wc_freq_q, pbc, transform, rlist, consume,
-                                           positive_even_only, true);
+                                           positive_even_only, true, ad_Wc);
 }
 }  // namespace librpa_int

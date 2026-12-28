@@ -118,7 +118,8 @@ int main(int argc, char **argv)
                     !dev.tetra_full_gw && !dev.tetra_q2r_diag && !dev.tetra_gamma_cell_average,
                 "diagnostic development options must default to off");
         require(dev.thermal_real_tensor && dev.thermal_kms_fold && dev.wing_gpu &&
-                    dev.headwing_fast_full_bz && dev.exx_gpu,
+                    dev.headwing_fast_full_bz && dev.exx_gpu && dev.sigc_ks_fast &&
+                    dev.chi0_q_batch_auto && dev.chi0_q_batch_auto_gpu && dev.wc_q_pool,
                 "production acceleration options must default to on");
         require(dev.tetra_image_factor == 3 && dev.rpa_lambda == 1.0,
                 "default image factor and RPA coupling constant changed");
@@ -127,11 +128,15 @@ int main(int argc, char **argv)
                     "thermal_kms_fold = false\nthermal_real_tensor = false\n"
                     "direct_chi0_bandpair_diag = true\nwing_gpu = false\n"
                     "headwing_fast_full_bz = false\nexx_gpu = false\n"
+                    "sigc_ks_fast = false\nchi0_q_batch_auto = false\n"
+                    "chi0_q_batch_auto_gpu = false\nwc_q_pool = false\n"
                     "rpa_lambda = 0.5\n");
         require(dev.tetra_full_gw && dev.tetra_q2r_diag && dev.tetra_gamma_cell_average &&
                     dev.tetra_image_factor == 5 && !dev.thermal_kms_fold &&
                     !dev.thermal_real_tensor && dev.direct_chi0_bandpair_diag &&
                     !dev.wing_gpu && !dev.headwing_fast_full_bz && !dev.exx_gpu &&
+                    !dev.sigc_ks_fast && !dev.chi0_q_batch_auto &&
+                    !dev.chi0_q_batch_auto_gpu && !dev.wc_q_pool &&
                     dev.rpa_lambda == 0.5,
                 "development options were not read from the input file");
         for (const std::string setting : {"tetra_image_factor = 4\n",

@@ -5,11 +5,15 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "symmetry_context.h"
 #include "pbc.h"
@@ -777,6 +781,184 @@ symmetry_kstar_member_kfrac_targets_t build_symmetry_kstar_member_kfrac_targets(
     return targets;
 }
 
+namespace
+{
+
+struct FlatSymmetryKStarMember
+{
+    std::size_t ientry = 0;
+    std::size_t imember = 0;
+    double star_factor = 0.0;
+    Vector3_Order<double> k_bz_target{};
+};
+
+std::vector<Vector3_Order<int>> deduplicate_cells_preserving_order(
+    const std::vector<Vector3_Order<int>>& Rs)
+{
+    std::vector<Vector3_Order<int>> unique_Rs;
+    unique_Rs.reserve(Rs.size());
+    std::map<Vector3_Order<int>, bool> seen;
+    for (const auto& R : Rs)
+    {
+        if (seen.emplace(R, true).second) unique_Rs.push_back(R);
+    }
+    return unique_Rs;
+}
+
+template <class BuildBlock, class GetPhase>
+void batched_k_to_r_zgemm(
+    const std::size_t n_r,
+    const std::size_t n_k,
+    const std::size_t elem,
+    const std::complex<double> alpha,
+    BuildBlock&& build_block,
+    GetPhase&& get_phase,
+    std::vector<std::complex<double>>& out_r)
+{
+    out_r.assign(n_r * elem, std::complex<double>{0.0, 0.0});
+    if (n_r == 0 || n_k == 0 || elem == 0) return;
+
+    constexpr std::size_t kMaxScratchBytes = 64ULL * 1024ULL * 1024ULL;
+    const std::size_t elem_bytes = elem * sizeof(std::complex<double>);
+    std::size_t k_chunk = std::max<std::size_t>(1, kMaxScratchBytes / std::max<std::size_t>(1, elem_bytes));
+    k_chunk = std::min(k_chunk, n_k);
+
+    const bool blas_dims_ok =
+        n_r <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
+        elem <= static_cast<std::size_t>(std::numeric_limits<int>::max()) &&
+        k_chunk <= static_cast<std::size_t>(std::numeric_limits<int>::max());
+
+    std::vector<std::complex<double>> g_k(k_chunk * elem);
+    std::vector<std::complex<double>> phase_chunk(blas_dims_ok ? n_r * k_chunk : 0);
+
+    for (std::size_t k0 = 0; k0 < n_k; k0 += k_chunk)
+    {
+        const std::size_t kc = std::min(k_chunk, n_k - k0);
+        const auto kc_signed = static_cast<std::ptrdiff_t>(kc);
+#pragma omp parallel for schedule(static) if (kc > 1)
+        for (std::ptrdiff_t j = 0; j < kc_signed; ++j)
+        {
+            build_block(k0 + static_cast<std::size_t>(j), g_k.data() + static_cast<std::size_t>(j) * elem);
+        }
+
+        if (blas_dims_ok)
+        {
+            const auto nr_signed = static_cast<std::ptrdiff_t>(n_r);
+#pragma omp parallel for schedule(static) if (n_r * kc >= 1024)
+            for (std::ptrdiff_t ir = 0; ir < nr_signed; ++ir)
+            {
+                auto* row = phase_chunk.data() + static_cast<std::size_t>(ir) * kc;
+                for (std::size_t j = 0; j < kc; ++j)
+                    row[j] = get_phase(static_cast<std::size_t>(ir), k0 + j);
+            }
+            const std::complex<double> beta =
+                k0 == 0 ? std::complex<double>{0.0, 0.0} : std::complex<double>{1.0, 0.0};
+            LapackConnector::gemm(
+                'N', 'N',
+                static_cast<int>(n_r), static_cast<int>(elem), static_cast<int>(kc),
+                alpha, phase_chunk.data(), static_cast<int>(kc),
+                g_k.data(), static_cast<int>(elem),
+                beta, out_r.data(), static_cast<int>(elem));
+        }
+        else
+        {
+            const auto nr_signed = static_cast<std::ptrdiff_t>(n_r);
+#pragma omp parallel for schedule(static) if (n_r > 1)
+            for (std::ptrdiff_t ir = 0; ir < nr_signed; ++ir)
+            {
+                auto* dst = out_r.data() + static_cast<std::size_t>(ir) * elem;
+                for (std::size_t j = 0; j < kc; ++j)
+                {
+                    const auto w = alpha * get_phase(static_cast<std::size_t>(ir), k0 + j);
+                    const auto* src = g_k.data() + j * elem;
+                    for (std::size_t e = 0; e < elem; ++e) dst[e] += w * src[e];
+                }
+            }
+        }
+    }
+}
+
+}  // namespace
+
+std::map<Vector3_Order<int>, ComplexMatrix> get_symmetry_restored_dmat_cplx_Rs(
+    const SymmetryContext& ctx,
+    const std::vector<SpeciesBasisLayout>& wfc_layouts,
+    const MeanField& mf,
+    const int ispin,
+    const int ispinor_bra,
+    const int ispinor_ket,
+    const std::vector<Vector3_Order<double>>& kfrac_list,
+    const std::vector<Vector3_Order<int>>& Rs,
+    const std::map<atom_t, size_t>& atom_nw,
+    const symmetry_kstar_member_kfrac_targets_t* member_kfrac_targets,
+    const symmetry_kstar_representative_indices_t* representative_k_indices)
+{
+    const auto restore_entries = build_symmetry_kstar_restore_entries(
+        ctx, wfc_layouts, mf, kfrac_list, atom_nw, representative_k_indices);
+    validate_symmetry_kstar_member_kfrac_targets(restore_entries, member_kfrac_targets);
+
+    std::map<Vector3_Order<int>, ComplexMatrix> dmat_R;
+    const auto unique_Rs = deduplicate_cells_preserving_order(Rs);
+    if (unique_Rs.empty()) return dmat_R;
+
+    const int n_aos = mf.get_n_aos();
+    const std::size_t nao2 = static_cast<std::size_t>(n_aos) * static_cast<std::size_t>(n_aos);
+
+    std::vector<ComplexMatrix> dmat_ibz_list(restore_entries.size());
+    const auto n_entries_s = static_cast<std::ptrdiff_t>(restore_entries.size());
+#pragma omp parallel for schedule(static) if (n_entries_s > 1)
+    for (std::ptrdiff_t ie = 0; ie < n_entries_s; ++ie)
+    {
+        const auto ientry = static_cast<std::size_t>(ie);
+        dmat_ibz_list[ientry] = mf.get_dmat_cplx(
+            ispin, ispinor_bra, ispinor_ket, restore_entries[ientry].ik_mf);
+    }
+
+    std::vector<FlatSymmetryKStarMember> flat_members;
+    for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
+    {
+        const auto& entry = restore_entries[ientry];
+        const auto& star = *entry.star;
+        for (std::size_t imember = 0; imember != star.members.size(); ++imember)
+        {
+            const auto& member = star.members[imember];
+            flat_members.push_back({
+                ientry, imember, entry.star_factor,
+                get_symmetry_kstar_member_kfrac_target(member, member_kfrac_targets, ientry, imember)
+            });
+        }
+    }
+
+    std::vector<std::complex<double>> out_r;
+    batched_k_to_r_zgemm(
+        unique_Rs.size(), flat_members.size(), nao2, std::complex<double>{1.0, 0.0},
+        [&](const std::size_t im, std::complex<double>* dst)
+        {
+            const auto& fm = flat_members[im];
+            const auto& entry = restore_entries[fm.ientry];
+            const auto& member = entry.star->members[fm.imember];
+            const auto dmat_member = librpa_int::rotate_symmetry_kspace_matrix(
+                ctx, wfc_layouts, member, dmat_ibz_list[fm.ientry], atom_nw, entry.k_source,
+                member.time_reversal, &fm.k_bz_target);
+            std::copy_n(dmat_member.c, nao2, dst);
+        },
+        [&](const std::size_t ir, const std::size_t im)
+        {
+            const auto& fm = flat_members[im];
+            const double angle = -(fm.k_bz_target * unique_Rs[ir]) * TWO_PI;
+            return fm.star_factor * std::complex<double>(std::cos(angle), std::sin(angle));
+        },
+        out_r);
+
+    for (std::size_t ir = 0; ir < unique_Rs.size(); ++ir)
+    {
+        ComplexMatrix mat(n_aos, n_aos, false);
+        std::copy_n(out_r.data() + ir * nao2, nao2, mat.c);
+        dmat_R.emplace(unique_Rs[ir], std::move(mat));
+    }
+    return dmat_R;
+}
+
 ComplexMatrix get_symmetry_restored_dmat_cplx_R(
     const SymmetryContext& ctx,
     const std::vector<SpeciesBasisLayout>& wfc_layouts,
@@ -790,38 +972,16 @@ ComplexMatrix get_symmetry_restored_dmat_cplx_R(
     const symmetry_kstar_member_kfrac_targets_t* member_kfrac_targets,
     const symmetry_kstar_representative_indices_t* representative_k_indices)
 {
-    const auto restore_entries = build_symmetry_kstar_restore_entries(
-        ctx, wfc_layouts, mf, kfrac_list, atom_nw, representative_k_indices);
-    validate_symmetry_kstar_member_kfrac_targets(restore_entries, member_kfrac_targets);
-    ComplexMatrix dmat_cplx(mf.get_n_aos(), mf.get_n_aos());
-
-    for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
-    {
-        const auto& entry = restore_entries[ientry];
-        const auto& star = *entry.star;
-        const auto dmat_ibz = mf.get_dmat_cplx(ispin, ispinor_bra, ispinor_ket, entry.ik_mf);
-
-        for (std::size_t imember = 0; imember != star.members.size(); ++imember)
-        {
-            const auto& member = star.members[imember];
-            const auto& k_bz_target = get_symmetry_kstar_member_kfrac_target(
-                member, member_kfrac_targets, ientry, imember);
-            const auto dmat_member = librpa_int::rotate_symmetry_kspace_matrix(
-                ctx, wfc_layouts, member, dmat_ibz, atom_nw, entry.k_source,
-                member.time_reversal, &k_bz_target);
-            const double angle = -(k_bz_target * R) * TWO_PI;
-            const auto kphase = std::complex<double>(std::cos(angle), std::sin(angle));
-            dmat_cplx += (entry.star_factor * kphase) * dmat_member;
-        }
-    }
-
-    return dmat_cplx;
+    auto res = get_symmetry_restored_dmat_cplx_Rs(
+        ctx, wfc_layouts, mf, ispin, ispinor_bra, ispinor_ket, kfrac_list, {R}, atom_nw,
+        member_kfrac_targets, representative_k_indices);
+    return std::move(res.at(R));
 }
 
-SpinorBlocks4<ComplexMatrix> get_symmetry_restored_dmat_cplx_R_spinor(
+std::map<Vector3_Order<int>, SpinorBlocks4<ComplexMatrix>> get_symmetry_restored_dmat_cplx_Rs_spinor(
     const SymmetryContext& ctx, const std::vector<SpeciesBasisLayout>& wfc_layouts,
     const MeanField& mf, const int ispin, const std::vector<Vector3_Order<double>>& kfrac_list,
-    const Vector3_Order<int>& R, const std::map<atom_t, size_t>& atom_nw,
+    const std::vector<Vector3_Order<int>>& Rs, const std::map<atom_t, size_t>& atom_nw,
     const symmetry_kstar_member_kfrac_targets_t* member_kfrac_targets,
     const symmetry_kstar_representative_indices_t* representative_k_indices)
 {
@@ -833,66 +993,110 @@ SpinorBlocks4<ComplexMatrix> get_symmetry_restored_dmat_cplx_R_spinor(
         ctx, wfc_layouts, mf, kfrac_list, atom_nw, representative_k_indices);
     validate_symmetry_kstar_member_kfrac_targets(restore_entries, member_kfrac_targets);
 
-    const int n_aos = mf.get_n_aos();
-    SpinorBlocks4<ComplexMatrix> dmat_R{ComplexMatrix(n_aos, n_aos), ComplexMatrix(n_aos, n_aos),
-                                        ComplexMatrix(n_aos, n_aos), ComplexMatrix(n_aos, n_aos)};
+    std::map<Vector3_Order<int>, SpinorBlocks4<ComplexMatrix>> dmat_R;
+    const auto unique_Rs = deduplicate_cells_preserving_order(Rs);
+    if (unique_Rs.empty()) return dmat_R;
 
+    const int n_aos = mf.get_n_aos();
+    const std::size_t nao2 = static_cast<std::size_t>(n_aos) * static_cast<std::size_t>(n_aos);
+    const std::size_t elem4 = 4 * nao2;
+    const bool apply_gauge = (member_kfrac_targets != nullptr && !member_kfrac_targets->empty());
+
+    std::vector<SpinorBlocks4<ComplexMatrix>> dmat_ibz_list(restore_entries.size());
+    const auto n_entries_s = static_cast<std::ptrdiff_t>(restore_entries.size());
+#pragma omp parallel for schedule(static) if (n_entries_s > 1)
+    for (std::ptrdiff_t ie = 0; ie < n_entries_s; ++ie)
+    {
+        const auto ientry = static_cast<std::size_t>(ie);
+        const auto ik_mf = restore_entries[ientry].ik_mf;
+        dmat_ibz_list[ientry] = SpinorBlocks4<ComplexMatrix>{
+            mf.get_dmat_cplx(ispin, 0, 0, ik_mf),
+            mf.get_dmat_cplx(ispin, 0, 1, ik_mf),
+            mf.get_dmat_cplx(ispin, 1, 0, ik_mf),
+            mf.get_dmat_cplx(ispin, 1, 1, ik_mf),
+        };
+    }
+
+    std::vector<FlatSymmetryKStarMember> flat_members;
     for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
     {
         const auto& entry = restore_entries[ientry];
         const auto& star = *entry.star;
-        // Four source blocks at the representative; get_dmat_cplx zero-fills
-        // a missing (bra, ket) wfc channel.
-        const SpinorBlocks4<ComplexMatrix> dmat_ibz{
-            mf.get_dmat_cplx(ispin, 0, 0, entry.ik_mf),
-            mf.get_dmat_cplx(ispin, 0, 1, entry.ik_mf),
-            mf.get_dmat_cplx(ispin, 1, 0, entry.ik_mf),
-            mf.get_dmat_cplx(ispin, 1, 1, entry.ik_mf),
-        };
-
         for (std::size_t imember = 0; imember != star.members.size(); ++imember)
         {
             const auto& member = star.members[imember];
-            const auto& op = resolve_symmetry_kstar_member_spin_operation(ctx, member);
-            const auto& k_bz_target = get_symmetry_kstar_member_kfrac_target(
-                member, member_kfrac_targets, ientry, imember);
+            flat_members.push_back({
+                ientry, imember, entry.star_factor,
+                get_symmetry_kstar_member_kfrac_target(member, member_kfrac_targets, ientry, imember)
+            });
+        }
+    }
 
-            // Orbital transform built once per member, shared by the four
-            // source blocks. The gauge phases are excluded here and applied
-            // after the kernel so that the antiunitary Theta remap conjugates
-            // only the spatial-rotation part (same convention as the spinor
-            // Green's-function restore, report section 6.7).
+    std::vector<std::complex<double>> out_r;
+    batched_k_to_r_zgemm(
+        unique_Rs.size(), flat_members.size(), elem4, std::complex<double>{1.0, 0.0},
+        [&](const std::size_t im, std::complex<double>* dst)
+        {
+            const auto& fm = flat_members[im];
+            const auto& entry = restore_entries[fm.ientry];
+            const auto& member = entry.star->members[fm.imember];
+            const auto& op = resolve_symmetry_kstar_member_spin_operation(ctx, member);
             const ComplexMatrix transform = build_symmetry_kspace_operator_transform_matrix(
                 ctx, wfc_layouts, member, atom_nw, entry.k_source, false, nullptr);
             const ComplexMatrix transform_dag = transpose(transform, true);
             const auto orbit =
                 [&transform, &transform_dag](std::size_t spatial_id, const ComplexMatrix& block)
             {
-                (void)spatial_id;  // the transform is resolved per member, not per spatial_id
+                (void)spatial_id;
                 return transform * block * transform_dag;
             };
-            auto dmat_member = transform_spinor_bilinear(op, dmat_ibz, orbit,
-                                                         BilinearConvention::SourceToTarget_DXDdag);
-
-            // Plain unitary re-gauging to the target k-point basis.
-            if (member_kfrac_targets != nullptr && !member_kfrac_targets->empty())
+            auto dmat_member = transform_spinor_bilinear(
+                op, dmat_ibz_list[fm.ientry], orbit, BilinearConvention::SourceToTarget_DXDdag);
+            if (apply_gauge)
             {
                 const auto phases = build_symmetry_kstar_member_target_gauge_phases(
-                    ctx, member, atom_nw.size(), &k_bz_target);
+                    ctx, member, atom_nw.size(), &fm.k_bz_target);
                 apply_spinor_member_gauge_phases(dmat_member, atom_nw, phases);
             }
+            std::copy_n(dmat_member.b00.c, nao2, dst);
+            std::copy_n(dmat_member.b01.c, nao2, dst + nao2);
+            std::copy_n(dmat_member.b10.c, nao2, dst + 2 * nao2);
+            std::copy_n(dmat_member.b11.c, nao2, dst + 3 * nao2);
+        },
+        [&](const std::size_t ir, const std::size_t im)
+        {
+            const auto& fm = flat_members[im];
+            const double angle = -(fm.k_bz_target * unique_Rs[ir]) * TWO_PI;
+            return fm.star_factor * std::complex<double>(std::cos(angle), std::sin(angle));
+        },
+        out_r);
 
-            const double angle = -(k_bz_target * R) * TWO_PI;
-            const auto kphase = std::complex<double>(std::cos(angle), std::sin(angle));
-            const auto factor = entry.star_factor * kphase;
-            dmat_R.b00 += factor * dmat_member.b00;
-            dmat_R.b01 += factor * dmat_member.b01;
-            dmat_R.b10 += factor * dmat_member.b10;
-            dmat_R.b11 += factor * dmat_member.b11;
-        }
+    for (std::size_t ir = 0; ir < unique_Rs.size(); ++ir)
+    {
+        const auto* src = out_r.data() + ir * elem4;
+        SpinorBlocks4<ComplexMatrix> blk{
+            ComplexMatrix(n_aos, n_aos, false), ComplexMatrix(n_aos, n_aos, false),
+            ComplexMatrix(n_aos, n_aos, false), ComplexMatrix(n_aos, n_aos, false)};
+        std::copy_n(src, nao2, blk.b00.c);
+        std::copy_n(src + nao2, nao2, blk.b01.c);
+        std::copy_n(src + 2 * nao2, nao2, blk.b10.c);
+        std::copy_n(src + 3 * nao2, nao2, blk.b11.c);
+        dmat_R.emplace(unique_Rs[ir], std::move(blk));
     }
-
     return dmat_R;
+}
+
+SpinorBlocks4<ComplexMatrix> get_symmetry_restored_dmat_cplx_R_spinor(
+    const SymmetryContext& ctx, const std::vector<SpeciesBasisLayout>& wfc_layouts,
+    const MeanField& mf, const int ispin, const std::vector<Vector3_Order<double>>& kfrac_list,
+    const Vector3_Order<int>& R, const std::map<atom_t, size_t>& atom_nw,
+    const symmetry_kstar_member_kfrac_targets_t* member_kfrac_targets,
+    const symmetry_kstar_representative_indices_t* representative_k_indices)
+{
+    auto res = get_symmetry_restored_dmat_cplx_Rs_spinor(
+        ctx, wfc_layouts, mf, ispin, kfrac_list, {R}, atom_nw,
+        member_kfrac_targets, representative_k_indices);
+    return std::move(res.at(R));
 }
 
 std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>>
@@ -921,21 +1125,60 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
     {
         gf_tau_R[tau] = {};
     }
-    if (Rs.empty())
+    const auto unique_Rs = deduplicate_cells_preserving_order(Rs);
+    if (unique_Rs.empty() || imagtimes.empty())
     {
         return gf_tau_R;
     }
 
+    const int n_aos = mf.get_n_aos();
     const int n_bands = mf.get_n_bands();
     const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
+    const std::size_t nao2 = static_cast<std::size_t>(n_aos) * static_cast<std::size_t>(n_aos);
+
+    std::vector<FlatSymmetryKStarMember> flat_members;
+    for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
+    {
+        const auto& entry = restore_entries[ientry];
+        const auto& star = *entry.star;
+        for (std::size_t imember = 0; imember != star.members.size(); ++imember)
+        {
+            const auto& member = star.members[imember];
+            flat_members.push_back({
+                ientry, imember, entry.star_factor,
+                get_symmetry_kstar_member_kfrac_target(member, member_kfrac_targets, ientry, imember)
+            });
+        }
+    }
+
+    const std::size_t n_r = unique_Rs.size();
+    const std::size_t n_m = flat_members.size();
+    std::vector<std::complex<double>> phase_all(n_r * n_m);
+    const auto nr_signed = static_cast<std::ptrdiff_t>(n_r);
+#pragma omp parallel for schedule(static) if (n_r * n_m >= 1024)
+    for (std::ptrdiff_t ir = 0; ir < nr_signed; ++ir)
+    {
+        const auto& R = unique_Rs[static_cast<std::size_t>(ir)];
+        auto* row = phase_all.data() + static_cast<std::size_t>(ir) * n_m;
+        for (std::size_t im = 0; im < n_m; ++im)
+        {
+            const auto& fm = flat_members[im];
+            const double angle = -(fm.k_bz_target * R) * TWO_PI;
+            row[im] = fm.star_factor * std::complex<double>(std::cos(angle), std::sin(angle));
+        }
+    }
+
+    std::vector<ComplexMatrix> gf_ibz_list(restore_entries.size());
+    std::vector<std::complex<double>> out_r;
+    const auto n_entries_s = static_cast<std::ptrdiff_t>(restore_entries.size());
 
     for (const auto tau : imagtimes)
     {
-        for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
+#pragma omp parallel for schedule(static) if (n_entries_s > 1)
+        for (std::ptrdiff_t ie = 0; ie < n_entries_s; ++ie)
         {
+            const auto ientry = static_cast<std::size_t>(ie);
             const auto& entry = restore_entries[ientry];
-            const auto& star = *entry.star;
-
             std::vector<double> prefactors(static_cast<std::size_t>(n_bands), 0.0);
             for (int ib = 0; ib != n_bands; ++ib)
             {
@@ -943,30 +1186,35 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
                 prefactors[static_cast<std::size_t>(ib)] =
                     gf_imagtime_weight(tau, occ_weight, entry.kpoint_weight);
             }
-
-            const auto gf_ibz = build_gf_cplx_imagtime_with_prefactor(
+            gf_ibz_list[ientry] = build_gf_cplx_imagtime_with_prefactor(
                 mf, ispin, ispinor_bra, ispinor_ket, entry.ik_mf, tau, prefactors, band_mask,
                 entry.kpoint_weight);
+        }
 
-            for (std::size_t imember = 0; imember != star.members.size(); ++imember)
+        batched_k_to_r_zgemm(
+            n_r, n_m, nao2, std::complex<double>{1.0, 0.0},
+            [&](const std::size_t im, std::complex<double>* dst)
             {
-                const auto& member = star.members[imember];
-                const auto& k_bz_target = get_symmetry_kstar_member_kfrac_target(
-                    member, member_kfrac_targets, ientry, imember);
+                const auto& fm = flat_members[im];
+                const auto& entry = restore_entries[fm.ientry];
+                const auto& member = entry.star->members[fm.imember];
                 const auto gf_member = librpa_int::rotate_symmetry_kspace_matrix(
-                    ctx, wfc_layouts, member, gf_ibz, atom_nw, entry.k_source,
-                    member.time_reversal, &k_bz_target);
-                for (const auto& R : Rs)
-                {
-                    const double angle = -(k_bz_target * R) * TWO_PI;
-                    const auto kphase = std::complex<double>(std::cos(angle), std::sin(angle));
-                    if (gf_tau_R.at(tau).count(R) == 0)
-                    {
-                        gf_tau_R[tau][R].create(mf.get_n_aos(), mf.get_n_aos());
-                    }
-                    gf_tau_R[tau][R] += (entry.star_factor * kphase) * gf_member;
-                }
-            }
+                    ctx, wfc_layouts, member, gf_ibz_list[fm.ientry], atom_nw, entry.k_source,
+                    member.time_reversal, &fm.k_bz_target);
+                std::copy_n(gf_member.c, nao2, dst);
+            },
+            [&](const std::size_t ir, const std::size_t im)
+            {
+                return phase_all[ir * n_m + im];
+            },
+            out_r);
+
+        auto& tau_map = gf_tau_R[tau];
+        for (std::size_t ir = 0; ir < n_r; ++ir)
+        {
+            ComplexMatrix mat(n_aos, n_aos, false);
+            std::copy_n(out_r.data() + ir * nao2, nao2, mat.c);
+            tau_map.emplace(unique_Rs[ir], std::move(mat));
         }
     }
 
@@ -1002,7 +1250,8 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
     {
         gf_tau_R[tau] = {};
     }
-    if (Rs.empty())
+    const auto unique_Rs = deduplicate_cells_preserving_order(Rs);
+    if (unique_Rs.empty() || imagtimes.empty())
     {
         return gf_tau_R;
     }
@@ -1010,14 +1259,88 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
     const int n_aos = mf.get_n_aos();
     const int n_bands = mf.get_n_bands();
     const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
+    const std::size_t nao2 = static_cast<std::size_t>(n_aos) * static_cast<std::size_t>(n_aos);
+    const std::size_t elem4 = 4 * nao2;
+    const bool apply_gauge = (member_kfrac_targets != nullptr && !member_kfrac_targets->empty());
+
+    std::vector<FlatSymmetryKStarMember> flat_members;
+    for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
+    {
+        const auto& entry = restore_entries[ientry];
+        const auto& star = *entry.star;
+        for (std::size_t imember = 0; imember != star.members.size(); ++imember)
+        {
+            const auto& member = star.members[imember];
+            flat_members.push_back({
+                ientry, imember, entry.star_factor,
+                get_symmetry_kstar_member_kfrac_target(member, member_kfrac_targets, ientry, imember)
+            });
+        }
+    }
+
+    const std::size_t n_r = unique_Rs.size();
+    const std::size_t n_m = flat_members.size();
+    std::vector<std::complex<double>> phase_all(n_r * n_m);
+    const auto nr_signed = static_cast<std::ptrdiff_t>(n_r);
+#pragma omp parallel for schedule(static) if (n_r * n_m >= 1024)
+    for (std::ptrdiff_t ir = 0; ir < nr_signed; ++ir)
+    {
+        const auto& R = unique_Rs[static_cast<std::size_t>(ir)];
+        auto* row = phase_all.data() + static_cast<std::size_t>(ir) * n_m;
+        for (std::size_t im = 0; im < n_m; ++im)
+        {
+            const auto& fm = flat_members[im];
+            const double angle = -(fm.k_bz_target * R) * TWO_PI;
+            row[im] = fm.star_factor * std::complex<double>(std::cos(angle), std::sin(angle));
+        }
+    }
+
+    // Precompute tau-independent orbital transforms and gauge phases once per star member
+    // when multiple imaginary times are requested and total cache fits within 64 MiB.
+    struct SpinorMemberCache
+    {
+        ComplexMatrix transform;
+        ComplexMatrix transform_dag;
+        std::vector<std::complex<double>> gauge_phases;
+    };
+    constexpr std::size_t kSpinorTransformCacheBytes = 64ULL * 1024ULL * 1024ULL;
+    const bool cache_transforms =
+        imagtimes.size() > 1 && nao2 > 0 &&
+        n_m <= kSpinorTransformCacheBytes / (2 * nao2 * sizeof(std::complex<double>));
+    std::vector<SpinorMemberCache> member_cache(cache_transforms ? n_m : 0);
+    if (cache_transforms)
+    {
+        const auto nm_signed = static_cast<std::ptrdiff_t>(n_m);
+#pragma omp parallel for schedule(static) if (nm_signed > 1)
+        for (std::ptrdiff_t im_s = 0; im_s < nm_signed; ++im_s)
+        {
+            const auto im = static_cast<std::size_t>(im_s);
+            const auto& fm = flat_members[im];
+            const auto& entry = restore_entries[fm.ientry];
+            const auto& member = entry.star->members[fm.imember];
+            auto& slot = member_cache[im];
+            slot.transform = build_symmetry_kspace_operator_transform_matrix(
+                ctx, wfc_layouts, member, atom_nw, entry.k_source, false, nullptr);
+            slot.transform_dag = transpose(slot.transform, true);
+            if (apply_gauge)
+            {
+                slot.gauge_phases = build_symmetry_kstar_member_target_gauge_phases(
+                    ctx, member, atom_nw.size(), &fm.k_bz_target);
+            }
+        }
+    }
+
+    std::vector<SpinorBlocks4<ComplexMatrix>> gf_ibz_list(restore_entries.size());
+    std::vector<std::complex<double>> out_r;
+    const auto n_entries_s = static_cast<std::ptrdiff_t>(restore_entries.size());
 
     for (const auto tau : imagtimes)
     {
-        for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
+#pragma omp parallel for schedule(static) if (n_entries_s > 1)
+        for (std::ptrdiff_t ie = 0; ie < n_entries_s; ++ie)
         {
+            const auto ientry = static_cast<std::size_t>(ie);
             const auto& entry = restore_entries[ientry];
-            const auto& star = *entry.star;
-
             std::vector<double> prefactors(static_cast<std::size_t>(n_bands), 0.0);
             for (int ib = 0; ib != n_bands; ++ib)
             {
@@ -1025,10 +1348,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
                 prefactors[static_cast<std::size_t>(ib)] =
                     gf_imagtime_weight(tau, occ_weight, entry.kpoint_weight);
             }
-
-            // Four source blocks at the representative, zero-filled when a
-            // (bra, ket) wfc channel is missing.
-            const SpinorBlocks4<ComplexMatrix> gf_ibz{
+            gf_ibz_list[ientry] = SpinorBlocks4<ComplexMatrix>{
                 build_gf_cplx_imagtime_with_prefactor_zero_fill(
                     mf, ispin, 0, 0, entry.ik_mf, tau, prefactors, band_mask, entry.kpoint_weight),
                 build_gf_cplx_imagtime_with_prefactor_zero_fill(
@@ -1038,57 +1358,77 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
                 build_gf_cplx_imagtime_with_prefactor_zero_fill(
                     mf, ispin, 1, 1, entry.ik_mf, tau, prefactors, band_mask, entry.kpoint_weight),
             };
+        }
 
-            for (std::size_t imember = 0; imember != star.members.size(); ++imember)
+        batched_k_to_r_zgemm(
+            n_r, n_m, elem4, std::complex<double>{1.0, 0.0},
+            [&](const std::size_t im, std::complex<double>* dst)
             {
-                const auto& member = star.members[imember];
+                const auto& fm = flat_members[im];
+                const auto& entry = restore_entries[fm.ientry];
+                const auto& member = entry.star->members[fm.imember];
                 const auto& op = resolve_symmetry_kstar_member_spin_operation(ctx, member);
-                const auto& k_bz_target = get_symmetry_kstar_member_kfrac_target(
-                    member, member_kfrac_targets, ientry, imember);
-
-                // Orbital transform built once per member, shared by the four
-                // source blocks. The gauge phases are excluded here and
-                // applied after the kernel so that the antiunitary Theta remap
-                // conjugates only the spatial-rotation part (report section
-                // 6.7: spatial unitary first, Theta last).
-                const ComplexMatrix transform = build_symmetry_kspace_operator_transform_matrix(
-                    ctx, wfc_layouts, member, atom_nw, entry.k_source, false, nullptr);
-                const ComplexMatrix transform_dag = transpose(transform, true);
-                const auto orbit = [&transform, &transform_dag](std::size_t spatial_id,
-                                                                const ComplexMatrix& block) {
-                    (void)spatial_id;  // the transform is resolved per member, not per spatial_id
-                    return transform * block * transform_dag;
+                ComplexMatrix local_transform;
+                ComplexMatrix local_transform_dag;
+                const ComplexMatrix* transform_ptr = nullptr;
+                const ComplexMatrix* transform_dag_ptr = nullptr;
+                if (cache_transforms)
+                {
+                    transform_ptr = &member_cache[im].transform;
+                    transform_dag_ptr = &member_cache[im].transform_dag;
+                }
+                else
+                {
+                    local_transform = build_symmetry_kspace_operator_transform_matrix(
+                        ctx, wfc_layouts, member, atom_nw, entry.k_source, false, nullptr);
+                    local_transform_dag = transpose(local_transform, true);
+                    transform_ptr = &local_transform;
+                    transform_dag_ptr = &local_transform_dag;
+                }
+                const auto orbit = [transform_ptr, transform_dag_ptr](std::size_t spatial_id,
+                                                                      const ComplexMatrix& block) {
+                    (void)spatial_id;
+                    return (*transform_ptr) * block * (*transform_dag_ptr);
                 };
                 auto gf_member = transform_spinor_bilinear(
-                    op, gf_ibz, orbit, BilinearConvention::SourceToTarget_DXDdag);
-
-                // Plain unitary re-gauging to the target k-point basis.
-                if (member_kfrac_targets != nullptr && !member_kfrac_targets->empty())
+                    op, gf_ibz_list[fm.ientry], orbit, BilinearConvention::SourceToTarget_DXDdag);
+                if (apply_gauge)
                 {
-                    const auto phases = build_symmetry_kstar_member_target_gauge_phases(
-                        ctx, member, atom_nw.size(), &k_bz_target);
-                    apply_spinor_member_gauge_phases(gf_member, atom_nw, phases);
-                }
-
-                for (const auto& R : Rs)
-                {
-                    const double angle = -(k_bz_target * R) * TWO_PI;
-                    const auto kphase = std::complex<double>(std::cos(angle), std::sin(angle));
-                    const auto factor = entry.star_factor * kphase;
-                    auto& gf_R = gf_tau_R[tau][R];
-                    if (gf_R.b00.nr == 0)
+                    if (cache_transforms)
                     {
-                        gf_R.b00.create(n_aos, n_aos);
-                        gf_R.b01.create(n_aos, n_aos);
-                        gf_R.b10.create(n_aos, n_aos);
-                        gf_R.b11.create(n_aos, n_aos);
+                        apply_spinor_member_gauge_phases(
+                            gf_member, atom_nw, member_cache[im].gauge_phases);
                     }
-                    gf_R.b00 += factor * gf_member.b00;
-                    gf_R.b01 += factor * gf_member.b01;
-                    gf_R.b10 += factor * gf_member.b10;
-                    gf_R.b11 += factor * gf_member.b11;
+                    else
+                    {
+                        const auto phases = build_symmetry_kstar_member_target_gauge_phases(
+                            ctx, member, atom_nw.size(), &fm.k_bz_target);
+                        apply_spinor_member_gauge_phases(gf_member, atom_nw, phases);
+                    }
                 }
-            }
+                std::copy_n(gf_member.b00.c, nao2, dst);
+                std::copy_n(gf_member.b01.c, nao2, dst + nao2);
+                std::copy_n(gf_member.b10.c, nao2, dst + 2 * nao2);
+                std::copy_n(gf_member.b11.c, nao2, dst + 3 * nao2);
+            },
+            [&](const std::size_t ir, const std::size_t im)
+            {
+                return phase_all[ir * n_m + im];
+            },
+            out_r);
+
+        auto& tau_map = gf_tau_R[tau];
+        for (std::size_t ir = 0; ir < n_r; ++ir)
+        {
+            const auto* src = out_r.data() + ir * elem4;
+            SpinorBlocks4<ComplexMatrix> blk{
+                ComplexMatrix(n_aos, n_aos, false), ComplexMatrix(n_aos, n_aos, false),
+                ComplexMatrix(n_aos, n_aos, false), ComplexMatrix(n_aos, n_aos, false)};
+            std::copy_n(src, nao2, blk.b00.c);
+            std::copy_n(src + nao2, nao2, blk.b01.c);
+            std::copy_n(src + 2 * nao2, nao2, blk.b10.c);
+            std::copy_n(src + 3 * nao2, nao2, blk.b11.c);
+            tau_map.emplace(unique_Rs[ir], std::move(blk));
         }
     }
 
@@ -1536,18 +1876,69 @@ static std::map<Vector3_Order<int>, ComplexMatrix> transform_mean_field(
         }
     }
 
-    // Stream k blocks for local R subsets and nonuniform sampling.
-    for (int ik = 0; ik < nk; ++ik)
+    // Batched zgemm transform for local R subsets and nonuniform sampling.
+    if (nk <= 0) return result;
+    const std::size_t n_R = result.size();
+    std::vector<ComplexMatrix *> out_ptrs;
+    std::vector<Vector3_Order<int>> out_rs;
+    out_ptrs.reserve(n_R);
+    out_rs.reserve(n_R);
+    for (auto &entry : result)
     {
-        const ComplexMatrix block = build(ik);
-        for (std::pair<const Vector3_Order<int>, ComplexMatrix> &entry : result)
-        {
-            const Vector3_Order<int> &r = entry.first;
-            ComplexMatrix &out = entry.second;
-            if (!ik) out.create(block.nr, block.nc);
-            out += std::polar(1., -TWO_PI * (ks[ik] * r)) * block;
-        }
+        out_rs.push_back(entry.first);
+        out_ptrs.push_back(&entry.second);
     }
+    const ComplexMatrix first_block = build(0);
+    const int nr = first_block.nr;
+    const int nc = first_block.nc;
+    const std::size_t n_elem = static_cast<std::size_t>(first_block.size);
+    for (auto *p : out_ptrs) p->create(nr, nc);
+    if (n_elem == 0) return result;
+
+    const std::size_t k_tile_cap = std::max<std::size_t>(
+        1, std::min<std::size_t>(static_cast<std::size_t>(nk),
+                                 (32ULL << 20) / (n_elem * sizeof(cplxdb))));
+    std::vector<cplxdb> G_tile(n_elem * k_tile_cap);
+    std::vector<cplxdb> P_tile(k_tile_cap * n_R);
+    std::vector<cplxdb> G_R(n_elem * n_R, cplxdb(0.0, 0.0));
+
+    for (int tile_k0 = 0; tile_k0 < nk; tile_k0 += static_cast<int>(k_tile_cap))
+    {
+        const std::size_t n_act =
+            std::min(k_tile_cap, static_cast<std::size_t>(nk - tile_k0));
+        if (tile_k0 == 0)
+        {
+            std::copy_n(first_block.c, n_elem, G_tile.data());
+            for (std::size_t a = 1; a < n_act; ++a)
+            {
+                const ComplexMatrix block = build(static_cast<int>(a));
+                std::copy_n(block.c, n_elem, G_tile.data() + a * n_elem);
+            }
+        }
+        else
+        {
+            for (std::size_t a = 0; a < n_act; ++a)
+            {
+                const ComplexMatrix block = build(tile_k0 + static_cast<int>(a));
+                std::copy_n(block.c, n_elem, G_tile.data() + a * n_elem);
+            }
+        }
+        for (std::size_t iR = 0; iR < n_R; ++iR)
+        {
+            const auto &r = out_rs[iR];
+            auto *p_col = P_tile.data() + iR * n_act;
+            for (std::size_t a = 0; a != n_act; ++a)
+                p_col[a] = std::polar(
+                    1.0, -TWO_PI * (ks[static_cast<std::size_t>(tile_k0) + a] * r));
+        }
+        LapackConnector::gemm_f('N', 'N', static_cast<int>(n_elem), static_cast<int>(n_R),
+                                static_cast<int>(n_act), cplxdb(1.0, 0.0), G_tile.data(),
+                                static_cast<int>(n_elem), P_tile.data(), static_cast<int>(n_act),
+                                cplxdb(1.0, 0.0), G_R.data(), static_cast<int>(n_elem));
+    }
+
+    for (std::size_t iR = 0; iR != n_R; ++iR)
+        std::copy_n(G_R.data() + iR * n_elem, n_elem, out_ptrs[iR]->c);
     return result;
 }
 

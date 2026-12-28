@@ -30,6 +30,10 @@ DevOptions::DevOptions() :
     wing_gpu(true),
     headwing_fast_full_bz(true),
     exx_gpu(true),
+    sigc_ks_fast(true),
+    chi0_q_batch_auto(true),
+    chi0_q_batch_auto_gpu(true),
+    wc_q_pool(true),
     rpa_lambda(1.0)
 {}
 
