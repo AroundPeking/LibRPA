@@ -18,6 +18,7 @@
 #include "../io/global_io.h"
 #include "../mpi/global_mpi.h"
 #include "../utils/constants.h"
+#include "../utils/dev_options.h"
 #include "fft_test_log.h"
 
 using namespace librpa_int;
@@ -313,6 +314,14 @@ void test_minimax(int spins, int n_bands, bool immediate = false)
         }
     f.method = LIBRPA_METHOD_AUTO;
     {
+        // Verify legacy FFT R->q path explicitly when chi0_q_batch_auto = false.
+        const bool prev_auto = global::dev_opts.chi0_q_batch_auto;
+        struct RestoreAutoBatch
+        {
+            bool prev;
+            ~RestoreAutoBatch() { global::dev_opts.chi0_q_batch_auto = prev; }
+        } restore_auto{prev_auto};
+        global::dev_opts.chi0_q_batch_auto = false;
         FFTTestLog log;
         f.build();
         // Only the single-rank fixture guarantees ownership of every pair.
@@ -323,6 +332,21 @@ void test_minimax(int spins, int n_bands, bool immediate = false)
         }
     }
     f.compare(2.e-5);
+    if (immediate)
+    {
+        // Also verify default auto chi0_q_batch::transform matches legacy path.
+        const auto legacy_auto = f.chi->take_chi0_q();
+        f.build();
+        f.compare(2.e-5);
+        for (double w : f.ds.tfg.get_freq_nodes())
+            for (const auto &q : f.chi->active_qpoints())
+                for (const auto &[I, J] : f.pairs)
+                {
+                    const auto &a = legacy_auto.at(w).at(q).at(I).at(J);
+                    const auto &b = f.chi->get_chi0_q().at(w).at(q).at(I).at(J);
+                    for (int i = 0; i < a.size; ++i) close(b.c[i], a.c[i], 1.e-5);
+                }
+    }
     for (double w : f.ds.tfg.get_freq_nodes())
         for (const auto &q : f.chi->active_qpoints())
             for (const auto &[I, J] : f.pairs)

@@ -442,6 +442,75 @@ void check_intrablock_mixed_scale_and_near_identity()
         if (comm.myid == 0)
             std::cout << "THERMAL_WC_PREPARE_INTRABLOCK_AND_NEAR_ID_PASS err=" << err << '\n';
     }
+
+    // Subtest C: large metallic-scale Hermitian W_+ (~1e4) with 1-ULP (~1.5e-12) off-diagonal
+    // rounding must certify positive_hermitian == true rather than tripping an unscaled 1e-12 cap.
+    {
+        ThermalWcQMap wc;
+        for (double frequency : {0.0, frequencies[0]})
+        {
+            auto w = init_local_mat<cplxdb>(desc, MAJOR::COL);
+            for (int i = 0; i < desc.m_loc(); ++i)
+                for (int j = 0; j < desc.n_loc(); ++j)
+                {
+                    const int a = desc.indx_l2g_r(i), b = desc.indx_l2g_c(j);
+                    if (a == b)
+                        w(i, j) = cplxdb(-1.0e4 * (1 + a), 0.0);
+                    else if (a < b)
+                        w(i, j) = cplxdb(5.0e3, 2.0e3 + (frequency > 0.0 ? 1.5e-12 : 0.0));
+                    else
+                        w(i, j) = cplxdb(5.0e3, -2.0e3);
+                }
+            wc[frequency][q] = std::move(w);
+        }
+        bool positive_hermitian = false;
+        const auto compact = prepare_thermal_wc(comm, wc, pbc, transform, desc, desc, nullptr,
+                                                nullptr, nullptr, nullptr, &positive_hermitian);
+        if (!positive_hermitian || compact.size() != 2)
+            throw std::runtime_error(
+                "metallic-scale Hermitian Wc with 1-ULP rounding was falsely rejected");
+
+        // Subtest D: symmetry-cancelled zero off-diagonal (1.5e-11 rounding noise next to
+        // -1e4 and -2e2 diagonal) + decayed high-frequency (eps^-1 - I) noise (~1.5e-13)
+        // must also certify positive_hermitian == true across multi-rank BLACS grids.
+        const auto transform_hi = ThermalGWTransform::from_quadrature(
+            8, {1, 3, 5, 7}, {2, 2, 2, 2}, {2, 1, 0, -1, -2}, {0, -1});
+        const auto freqs_hi = transform_hi.get_bosonic_frequencies_ha();
+        ThermalWcQMap wc_sym_zero;
+        for (double frequency : {0.0, freqs_hi[1], freqs_hi[0]})
+        {
+            auto w = init_local_mat<cplxdb>(desc, MAJOR::COL);
+            const bool hi_freq = (frequency == freqs_hi[0]);
+            for (int i = 0; i < desc.m_loc(); ++i)
+                for (int j = 0; j < desc.n_loc(); ++j)
+                {
+                    const int a = desc.indx_l2g_r(i), b = desc.indx_l2g_c(j);
+                    if (hi_freq)
+                    {
+                        w(i, j) = (a == b) ? cplxdb(-1.0e-7 / (1 + a), 0.0)
+                                  : (a < b) ? cplxdb(1.2e-13, -1.5e-13)
+                                            : cplxdb(-0.9e-13, -0.8e-13);
+                    }
+                    else
+                    {
+                        w(i, j) = (a == 0 && b == 0)   ? cplxdb(-1.0e4, 0.0)
+                                  : (a == 1 && b == 1) ? cplxdb(-2.0e2, 0.0)
+                                  : (a < b)            ? cplxdb(1.5e-11, -1.2e-11)
+                                                       : cplxdb(-0.8e-11, -0.9e-11);
+                    }
+                }
+            wc_sym_zero[frequency][q] = std::move(w);
+        }
+        bool sym_zero_hermitian = false;
+        const auto compact_sz =
+            prepare_thermal_wc(comm, wc_sym_zero, pbc, transform_hi, desc, desc, nullptr, nullptr,
+                               nullptr, nullptr, &sym_zero_hermitian);
+        if (!sym_zero_hermitian || compact_sz.size() != 3)
+            throw std::runtime_error(
+                "symmetry-cancelled off-diagonal / decayed high-freq Hermitian Wc was rejected");
+        if (comm.myid == 0)
+            std::cout << "THERMAL_WC_PREPARE_LARGE_HERMITIAN_PASS\n";
+    }
 }
 
 int main(int argc, char **argv)

@@ -199,7 +199,7 @@ void thermal_Wc_freq_q_to_tau_R_stream_grouped(
     std::map<double, std::map<Vector3_Order<double>, Matz>> &Wc_freq_q,
     const PeriodicBoundaryData &pbc, const ThermalGWTransform &transform,
     const std::vector<Vector3_Order<int>> &rlist, const ThermalWcGroupedTimeConsumer &consume,
-    bool positive_even_only = false);
+    bool positive_even_only = false, const ArrayDesc *ad_Wc = nullptr);
 
 //! Fourier transform screened Coulomb in q-space to R-space, but still in frequency domain
 std::map<double, std::map<Vector3_Order<int>, Matz>> FT_Wc_freq_q(

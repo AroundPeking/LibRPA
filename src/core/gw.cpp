@@ -39,6 +39,10 @@
 #include "../utils/libri_utils.h"
 #include "../utils/profiler.h"
 #include "../math/la_connector.h"
+#include "../math/lapack_connector.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #if defined(LIBRPA_USE_CUDA) || defined(LIBRPA_USE_HIP)
 #include <ddla/ddla.h>
 #endif
@@ -2659,6 +2663,10 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
             if (!solver_initialized)
             {
                 use_real_gw = gf_is_real && wc_is_real;
+                printf_comm_root(
+                    comm_h,
+                    "Thermal Sigma real-tensor check: gf_is_real=%d wc_is_real=%d -> scalar=%s\n",
+                    gf_is_real ? 1 : 0, wc_is_real ? 1 : 0, use_real_gw ? "real" : "complex");
 #ifdef LIBRPA_USE_LIBGDLA
                 if (request_gdla)
                 {
@@ -2795,7 +2803,7 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                 process_time_group(*gw_cplx, cplxdb{}, std::false_type{}, time_group,
                                    std::move(wc_tau_r));
         },
-        wc_positive_even_only);
+        wc_positive_even_only, &ad_wc);
     return result;
 #endif
 }
@@ -4476,6 +4484,557 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                     global::profiler.stop("g0w0_build_sigc_KS_find_bvk");
 
                     global::profiler.start("g0w0_build_sigc_KS_rotate_kserial");
+                    const auto &freqs_vec = this->get_sigc_frequency_nodes();
+                    const std::size_t n_freq = freqs_vec.size();
+                    const std::size_t n_k = kfrac_target.size();
+
+                    // Frequency-distributed dense BLAS zgemm + OpenMP fast path:
+                    // distributes frequencies round-robin across MPI ranks, performs R->k
+                    // in one BLAS zgemm per frequency, and projects AO->KS in parallel over k.
+                    int allow_fast_sigc_ks = global::dev_opts.sigc_ks_fast ? 1 : 0;
+                    MPI_Bcast(&allow_fast_sigc_ks, 1, MPI_INT, 0, comm_h.comm);
+
+                    bool used_fast_sigc_ks = false;
+                    if (allow_fast_sigc_ks != 0 && !this->output_sigc_mat_kf &&
+                        n_aos > 0 && n_bands > 0 && n_aos <= 1024 && n_bands <= 1024 &&
+                        n_freq > 0 && n_k > 0)
+                    {
+                        // Gather sorted union of BvK-remapped R vectors across all frequencies and ranks.
+                        std::set<Vector3_Order<int>> local_R_set;
+                        for (const auto &freq : freqs_vec)
+                        {
+                            for (const auto &[I, J_map] : sigc_isp_local.at(freq))
+                                for (const auto &[J, R_map] : J_map)
+                                    for (const auto &[R, mat] : R_map)
+                                        local_R_set.insert(R);
+                        }
+                        std::vector<int> local_R_flat;
+                        local_R_flat.reserve(local_R_set.size() * 3);
+                        for (const auto &R : local_R_set)
+                        {
+                            local_R_flat.push_back(R.x);
+                            local_R_flat.push_back(R.y);
+                            local_R_flat.push_back(R.z);
+                        }
+                        const int my_r_ints = static_cast<int>(local_R_flat.size());
+                        std::vector<int> r_counts(comm_h.nprocs, 0);
+                        MPI_Allgather(&my_r_ints, 1, MPI_INT, r_counts.data(), 1, MPI_INT,
+                                      comm_h.comm);
+                        std::vector<int> r_displs(comm_h.nprocs, 0);
+                        std::size_t total_r_ints = 0;
+                        bool counts_fit_int = true;
+                        constexpr std::size_t kIntMax =
+                            static_cast<std::size_t>(std::numeric_limits<int>::max());
+                        for (int p = 0; p < comm_h.nprocs; ++p)
+                        {
+                            if (total_r_ints > kIntMax) counts_fit_int = false;
+                            r_displs[p] = static_cast<int>(std::min(total_r_ints, kIntMax));
+                            total_r_ints += static_cast<std::size_t>(r_counts[p]);
+                        }
+                        if (total_r_ints > kIntMax) counts_fit_int = false;
+
+                        std::vector<Vector3_Order<int>> R_list_all;
+                        if (counts_fit_int)
+                        {
+                            std::vector<int> all_R_flat(total_r_ints);
+                            int dummy_int = 0;
+                            MPI_Allgatherv(
+                                local_R_flat.empty() ? &dummy_int : local_R_flat.data(),
+                                my_r_ints, MPI_INT,
+                                all_R_flat.empty() ? &dummy_int : all_R_flat.data(),
+                                r_counts.data(), r_displs.data(), MPI_INT, comm_h.comm);
+                            std::set<Vector3_Order<int>> global_R_set;
+                            for (std::size_t i = 0; i + 2 < all_R_flat.size(); i += 3)
+                                global_R_set.emplace(all_R_flat[i], all_R_flat[i + 1],
+                                                     all_R_flat[i + 2]);
+                            R_list_all.assign(global_R_set.begin(), global_R_set.end());
+                        }
+
+                        const std::size_t n_R = R_list_all.size();
+                        const std::size_t nao_sz = static_cast<std::size_t>(n_aos);
+                        const std::size_t nb_sz = static_cast<std::size_t>(n_bands);
+                        const std::size_t nao2 = nao_sz * nao_sz;
+                        const std::size_t nb2 = nb_sz * nb_sz;
+                        const std::size_t nprocs_sz = static_cast<std::size_t>(comm_h.nprocs);
+
+                        int wfc_valid_local = 1;
+                        const auto &wfc_bra_map = wfc_target.at(isp).at(ispn_bra);
+                        const auto &wfc_ket_map = wfc_target.at(isp).at(ispn_ket);
+                        for (std::size_t ik = 0; ik < n_k; ++ik)
+                        {
+                            const auto it_b = wfc_bra_map.find(static_cast<int>(ik));
+                            const auto it_k = wfc_ket_map.find(static_cast<int>(ik));
+                            if (it_b == wfc_bra_map.end() || it_k == wfc_ket_map.end() ||
+                                it_b->second.nr != n_bands || it_b->second.nc != n_aos ||
+                                it_k->second.nr != n_bands || it_k->second.nc != n_aos)
+                            {
+                                wfc_valid_local = 0;
+                                break;
+                            }
+                        }
+
+                        constexpr std::size_t kMaxFastBytes = 512ULL * 1024ULL * 1024ULL;
+                        const std::size_t ao_buf_elems = (n_R + n_k) * nao2;
+                        const std::size_t ks_buf_elems =
+                            this->output_sigc_ks_mat_kf ? (n_k * nb2) : 0;
+                        const std::size_t ao_send_max =
+                            nprocs_sz * n_R *
+                            static_cast<std::size_t>(desc_nao_nao.m_loc()) *
+                            static_cast<std::size_t>(desc_nao_nao.n_loc());
+                        const std::size_t ks_recv_max =
+                            this->output_sigc_ks_mat_kf
+                                ? (nprocs_sz * n_k *
+                                   static_cast<std::size_t>(desc_sigc_is_ik_f_KS.m_loc()) *
+                                   static_cast<std::size_t>(desc_sigc_is_ik_f_KS.n_loc()))
+                                : 0;
+                        const std::size_t diag_gather_elems = nprocs_sz * n_k * nb_sz;
+
+                        int fast_ok =
+                            (counts_fit_int && wfc_valid_local &&
+                             (ao_buf_elems + ks_buf_elems) <=
+                                 kMaxFastBytes / sizeof(cplxdb) &&
+                             n_R * nao2 <= kIntMax &&
+                             n_k * nao2 <= kIntMax &&
+                             n_k * nb2 <= kIntMax &&
+                             ao_send_max <= kIntMax &&
+                             ks_recv_max <= kIntMax &&
+                             diag_gather_elems <= kIntMax)
+                                ? 1
+                                : 0;
+                        MPI_Allreduce(MPI_IN_PLACE, &fast_ok, 1, MPI_INT, MPI_MIN, comm_h.comm);
+
+                        if (fast_ok)
+                        {
+                            used_fast_sigc_ks = true;
+
+                            // Share desc_nao_nao local-to-global row/col maps across all ranks.
+                            const int my_ao_m = desc_nao_nao.m_loc();
+                            const int my_ao_n = desc_nao_nao.n_loc();
+                            std::vector<int> ao_m_all(nprocs_sz), ao_n_all(nprocs_sz);
+                            MPI_Allgather(&my_ao_m, 1, MPI_INT, ao_m_all.data(), 1, MPI_INT,
+                                          comm_h.comm);
+                            MPI_Allgather(&my_ao_n, 1, MPI_INT, ao_n_all.data(), 1, MPI_INT,
+                                          comm_h.comm);
+                            std::vector<int> my_ao_rows(my_ao_m), my_ao_cols(my_ao_n);
+                            for (int i = 0; i < my_ao_m; ++i)
+                                my_ao_rows[i] = desc_nao_nao.indx_l2g_r(i);
+                            for (int j = 0; j < my_ao_n; ++j)
+                                my_ao_cols[j] = desc_nao_nao.indx_l2g_c(j);
+
+                            std::vector<int> ao_row_off(nprocs_sz, 0), ao_col_off(nprocs_sz, 0);
+                            int ao_rows_tot = 0, ao_cols_tot = 0;
+                            for (int p = 0; p < comm_h.nprocs; ++p)
+                            {
+                                ao_row_off[p] = ao_rows_tot;
+                                ao_rows_tot += ao_m_all[p];
+                                ao_col_off[p] = ao_cols_tot;
+                                ao_cols_tot += ao_n_all[p];
+                            }
+                            std::vector<int> ao_rows_all(ao_rows_tot), ao_cols_all(ao_cols_tot);
+                            int dummy_int = 0;
+                            MPI_Allgatherv(
+                                my_ao_rows.empty() ? &dummy_int : my_ao_rows.data(), my_ao_m,
+                                MPI_INT,
+                                ao_rows_all.empty() ? &dummy_int : ao_rows_all.data(),
+                                ao_m_all.data(), ao_row_off.data(), MPI_INT, comm_h.comm);
+                            MPI_Allgatherv(
+                                my_ao_cols.empty() ? &dummy_int : my_ao_cols.data(), my_ao_n,
+                                MPI_INT,
+                                ao_cols_all.empty() ? &dummy_int : ao_cols_all.data(),
+                                ao_n_all.data(), ao_col_off.data(), MPI_INT, comm_h.comm);
+
+                            // Index locally owned AO rows/cols by atom for zero-overhead packing.
+                            std::vector<std::vector<std::pair<int, int>>> my_atom_rows(
+                                this->atbasis_wfc.n_atoms);
+                            std::vector<std::vector<std::pair<int, int>>> my_atom_cols(
+                                this->atbasis_wfc.n_atoms);
+                            for (int il = 0; il < my_ao_m; ++il)
+                            {
+                                int iat = 0, local_i = 0;
+                                this->atbasis_wfc.get_local_index(my_ao_rows[il], iat, local_i);
+                                my_atom_rows[iat].emplace_back(local_i, il);
+                            }
+                            for (int jl = 0; jl < my_ao_n; ++jl)
+                            {
+                                int jat = 0, local_j = 0;
+                                this->atbasis_wfc.get_local_index(my_ao_cols[jl], jat, local_j);
+                                my_atom_cols[jat].emplace_back(local_j, jl);
+                            }
+
+                            std::map<Vector3_Order<int>, std::size_t> R_to_idx;
+                            for (std::size_t ir = 0; ir < n_R; ++ir)
+                                R_to_idx.emplace(R_list_all[ir], ir);
+
+                            // Precompute R->k Fourier phase matrix Phase(n_k x n_R) once.
+                            std::vector<cplxdb> phase_kR(n_k * n_R);
+                            if (n_R > 0)
+                            {
+                                const auto nk_signed = static_cast<std::ptrdiff_t>(n_k);
+#pragma omp parallel for schedule(static) if (n_k * n_R >= 1024)
+                                for (std::ptrdiff_t ik_s = 0; ik_s < nk_signed; ++ik_s)
+                                {
+                                    const auto ik = static_cast<std::size_t>(ik_s);
+                                    const auto &kf = kfrac_target[ik];
+                                    cplxdb *row = phase_kR.data() + ik * n_R;
+                                    for (std::size_t ir = 0; ir < n_R; ++ir)
+                                    {
+                                        const double ang = (kf * R_list_all[ir]) * TWO_PI;
+                                        row[ir] = cplxdb{std::cos(ang), std::sin(ang)};
+                                    }
+                                }
+                            }
+
+                            // If exporting full KS matrices, share desc_sigc_is_ik_f_KS maps once.
+                            std::vector<int> ks_m_all, ks_n_all, ks_row_off, ks_col_off;
+                            std::vector<int> ks_rows_all, ks_cols_all;
+                            std::vector<std::size_t> ks_local_count;
+                            if (this->output_sigc_ks_mat_kf)
+                            {
+                                const int my_ks_m = desc_sigc_is_ik_f_KS.m_loc();
+                                const int my_ks_n = desc_sigc_is_ik_f_KS.n_loc();
+                                ks_m_all.resize(nprocs_sz);
+                                ks_n_all.resize(nprocs_sz);
+                                MPI_Allgather(&my_ks_m, 1, MPI_INT, ks_m_all.data(), 1, MPI_INT,
+                                              comm_h.comm);
+                                MPI_Allgather(&my_ks_n, 1, MPI_INT, ks_n_all.data(), 1, MPI_INT,
+                                              comm_h.comm);
+                                std::vector<int> my_ks_rows(my_ks_m), my_ks_cols(my_ks_n);
+                                for (int i = 0; i < my_ks_m; ++i)
+                                    my_ks_rows[i] = desc_sigc_is_ik_f_KS.indx_l2g_r(i);
+                                for (int j = 0; j < my_ks_n; ++j)
+                                    my_ks_cols[j] = desc_sigc_is_ik_f_KS.indx_l2g_c(j);
+                                ks_row_off.assign(nprocs_sz, 0);
+                                ks_col_off.assign(nprocs_sz, 0);
+                                ks_local_count.resize(nprocs_sz);
+                                int ks_rows_tot = 0, ks_cols_tot = 0;
+                                for (int p = 0; p < comm_h.nprocs; ++p)
+                                {
+                                    ks_row_off[p] = ks_rows_tot;
+                                    ks_rows_tot += ks_m_all[p];
+                                    ks_col_off[p] = ks_cols_tot;
+                                    ks_cols_tot += ks_n_all[p];
+                                    ks_local_count[p] =
+                                        static_cast<std::size_t>(ks_m_all[p]) *
+                                        static_cast<std::size_t>(ks_n_all[p]);
+                                }
+                                ks_rows_all.resize(ks_rows_tot);
+                                ks_cols_all.resize(ks_cols_tot);
+                                MPI_Allgatherv(
+                                    my_ks_rows.empty() ? &dummy_int : my_ks_rows.data(), my_ks_m,
+                                    MPI_INT,
+                                    ks_rows_all.empty() ? &dummy_int : ks_rows_all.data(),
+                                    ks_m_all.data(), ks_row_off.data(), MPI_INT, comm_h.comm);
+                                MPI_Allgatherv(
+                                    my_ks_cols.empty() ? &dummy_int : my_ks_cols.data(), my_ks_n,
+                                    MPI_INT,
+                                    ks_cols_all.empty() ? &dummy_int : ks_cols_all.data(),
+                                    ks_n_all.data(), ks_col_off.data(), MPI_INT, comm_h.comm);
+                            }
+
+                            const std::size_t my_ao_block =
+                                static_cast<std::size_t>(my_ao_m) *
+                                static_cast<std::size_t>(my_ao_n);
+                            std::vector<cplxdb> sigc_R_dense(n_R * nao2);
+                            std::vector<cplxdb> sigc_k_dense(n_k * nao2);
+                            std::vector<cplxdb> my_diag(n_k * nb_sz);
+                            std::vector<cplxdb> all_diag(
+                                comm_h.is_root() ? (nprocs_sz * n_k * nb_sz) : 0);
+                            cplxdb dummy_cplx{0.0, 0.0};
+
+                            for (std::size_t wave = 0; wave < n_freq; wave += nprocs_sz)
+                            {
+                                const std::size_t n_active = std::min(nprocs_sz, n_freq - wave);
+                                const bool active = static_cast<std::size_t>(comm_h.myid) < n_active;
+
+                                // 1. Pack locally owned disjoint AO tiles for active frequencies in this wave.
+                                std::vector<int> ao_scounts(nprocs_sz, 0), ao_sdispls(nprocs_sz, 0);
+                                std::vector<int> ao_rcounts(nprocs_sz, 0), ao_rdispls(nprocs_sz, 0);
+                                std::size_t ao_send_total = 0;
+                                for (std::size_t r = 0; r < n_active; ++r)
+                                {
+                                    ao_scounts[r] = static_cast<int>(n_R * my_ao_block);
+                                    ao_sdispls[r] = static_cast<int>(ao_send_total);
+                                    ao_send_total += n_R * my_ao_block;
+                                }
+                                std::size_t ao_recv_total = 0;
+                                if (active)
+                                {
+                                    for (int p = 0; p < comm_h.nprocs; ++p)
+                                    {
+                                        const std::size_t cnt =
+                                            n_R * static_cast<std::size_t>(ao_m_all[p]) *
+                                            static_cast<std::size_t>(ao_n_all[p]);
+                                        ao_rcounts[p] = static_cast<int>(cnt);
+                                        ao_rdispls[p] = static_cast<int>(ao_recv_total);
+                                        ao_recv_total += cnt;
+                                    }
+                                }
+
+                                std::vector<cplxdb> ao_send_buf(ao_send_total, cplxdb{0.0, 0.0});
+                                if (n_R > 0 && my_ao_block > 0)
+                                {
+                                    for (std::size_t r = 0; r < n_active; ++r)
+                                    {
+                                        cplxdb *seg = ao_send_buf.data() + ao_sdispls[r];
+                                        const auto &freq_map = sigc_isp_local.at(freqs_vec[wave + r]);
+                                        for (const auto &[I, J_map] : freq_map)
+                                        {
+                                            const auto &rows_I = my_atom_rows[I];
+                                            if (rows_I.empty()) continue;
+                                            for (const auto &[J, R_map] : J_map)
+                                            {
+                                                const auto &cols_J = my_atom_cols[J];
+                                                if (cols_J.empty()) continue;
+                                                for (const auto &[R, mat] : R_map)
+                                                {
+                                                    const std::size_t ir = R_to_idx.at(R);
+                                                    cplxdb *dst_r = seg + ir * my_ao_block;
+                                                    for (const auto &[li, il] : rows_I)
+                                                    {
+                                                        cplxdb *dst_row =
+                                                            dst_r +
+                                                            static_cast<std::size_t>(il) *
+                                                                static_cast<std::size_t>(my_ao_n);
+                                                        for (const auto &[lj, jl] : cols_J)
+                                                            dst_row[jl] = mat(li, lj);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                std::vector<cplxdb> ao_recv_buf(ao_recv_total);
+                                MPI_Alltoallv(
+                                    ao_send_buf.empty() ? &dummy_cplx : ao_send_buf.data(),
+                                    ao_scounts.data(), ao_sdispls.data(), MPI_CXX_DOUBLE_COMPLEX,
+                                    ao_recv_buf.empty() ? &dummy_cplx : ao_recv_buf.data(),
+                                    ao_rcounts.data(), ao_rdispls.data(), MPI_CXX_DOUBLE_COMPLEX,
+                                    comm_h.comm);
+                                ao_send_buf.clear();
+
+                                // 2. Reconstruct dense Sigc_R, Fourier transform via zgemm, and rotate AO->KS.
+                                std::fill(my_diag.begin(), my_diag.end(), cplxdb{0.0, 0.0});
+                                std::vector<int> ks_scounts(nprocs_sz, 0), ks_sdispls(nprocs_sz, 0);
+                                std::vector<int> ks_rcounts(nprocs_sz, 0), ks_rdispls(nprocs_sz, 0);
+                                std::size_t ks_send_total = 0;
+                                if (this->output_sigc_ks_mat_kf && active)
+                                {
+                                    for (int p = 0; p < comm_h.nprocs; ++p)
+                                    {
+                                        const std::size_t cnt = n_k * ks_local_count[p];
+                                        ks_scounts[p] = static_cast<int>(cnt);
+                                        ks_sdispls[p] = static_cast<int>(ks_send_total);
+                                        ks_send_total += cnt;
+                                    }
+                                }
+                                std::vector<cplxdb> ks_send_buf(ks_send_total, cplxdb{0.0, 0.0});
+
+                                if (active && n_R > 0)
+                                {
+                                    std::fill(sigc_R_dense.begin(), sigc_R_dense.end(),
+                                              cplxdb{0.0, 0.0});
+                                    const auto nr_signed = static_cast<std::ptrdiff_t>(n_R);
+#pragma omp parallel for schedule(static) if (n_R > 1)
+                                    for (std::ptrdiff_t ir_s = 0; ir_s < nr_signed; ++ir_s)
+                                    {
+                                        const auto ir = static_cast<std::size_t>(ir_s);
+                                        cplxdb *dst_mat = sigc_R_dense.data() + ir * nao2;
+                                        for (int p = 0; p < comm_h.nprocs; ++p)
+                                        {
+                                            const int mp = ao_m_all[p];
+                                            const int np = ao_n_all[p];
+                                            if (mp == 0 || np == 0) continue;
+                                            const std::size_t blk_p =
+                                                static_cast<std::size_t>(mp) *
+                                                static_cast<std::size_t>(np);
+                                            const cplxdb *src =
+                                                ao_recv_buf.data() + ao_rdispls[p] + ir * blk_p;
+                                            const int *rows_p = ao_rows_all.data() + ao_row_off[p];
+                                            const int *cols_p = ao_cols_all.data() + ao_col_off[p];
+                                            for (int il = 0; il < mp; ++il)
+                                            {
+                                                cplxdb *dst_row =
+                                                    dst_mat +
+                                                    static_cast<std::size_t>(rows_p[il]) * nao_sz;
+                                                const cplxdb *src_row =
+                                                    src +
+                                                    static_cast<std::size_t>(il) *
+                                                        static_cast<std::size_t>(np);
+                                                for (int jl = 0; jl < np; ++jl)
+                                                    dst_row[cols_p[jl]] = src_row[jl];
+                                            }
+                                        }
+                                    }
+
+                                    // Single BLAS zgemm for R -> k across all target k-points.
+                                    LapackConnector::gemm(
+                                        'N', 'N',
+                                        static_cast<int>(n_k), static_cast<int>(nao2),
+                                        static_cast<int>(n_R),
+                                        cplxdb{1.0, 0.0}, phase_kR.data(), static_cast<int>(n_R),
+                                        sigc_R_dense.data(), static_cast<int>(nao2),
+                                        cplxdb{0.0, 0.0}, sigc_k_dense.data(),
+                                        static_cast<int>(nao2));
+
+                                    const auto nk_signed = static_cast<std::ptrdiff_t>(n_k);
+                                    const bool want_ks_mat = this->output_sigc_ks_mat_kf;
+#pragma omp parallel
+                                    {
+                                        std::vector<cplxdb> bra_conj(nb_sz * nao_sz);
+                                        std::vector<cplxdb> temp_ba(nb_sz * nao_sz);
+                                        std::vector<cplxdb> sigc_ks(want_ks_mat ? nb2 : 0);
+#pragma omp for schedule(static)
+                                        for (std::ptrdiff_t ik_s = 0; ik_s < nk_signed; ++ik_s)
+                                        {
+                                            const auto ik = static_cast<std::size_t>(ik_s);
+                                            const auto &wfc_bra =
+                                                wfc_bra_map.at(static_cast<int>(ik));
+                                            const auto &wfc_ket =
+                                                wfc_ket_map.at(static_cast<int>(ik));
+                                            const cplxdb *bra_ptr = wfc_bra.c;
+                                            const cplxdb *ket_ptr = wfc_ket.c;
+                                            for (std::size_t idx = 0; idx < nb_sz * nao_sz; ++idx)
+                                                bra_conj[idx] = std::conj(bra_ptr[idx]);
+                                            const cplxdb *sigc_ao_k =
+                                                sigc_k_dense.data() + ik * nao2;
+                                            LapackConnector::gemm(
+                                                'N', 'N', n_bands, n_aos, n_aos,
+                                                cplxdb{1.0, 0.0}, bra_conj.data(), n_aos,
+                                                sigc_ao_k, n_aos,
+                                                cplxdb{0.0, 0.0}, temp_ba.data(), n_aos);
+                                            cplxdb *diag_k = my_diag.data() + ik * nb_sz;
+                                            if (want_ks_mat)
+                                            {
+                                                LapackConnector::gemm(
+                                                    'N', 'T', n_bands, n_bands, n_aos,
+                                                    cplxdb{1.0, 0.0}, temp_ba.data(), n_aos,
+                                                    ket_ptr, n_aos,
+                                                    cplxdb{0.0, 0.0}, sigc_ks.data(), n_bands);
+                                                for (std::size_t ib = 0; ib < nb_sz; ++ib)
+                                                    diag_k[ib] = sigc_ks[ib * nb_sz + ib];
+                                                for (int p = 0; p < comm_h.nprocs; ++p)
+                                                {
+                                                    const int mp = ks_m_all[p];
+                                                    const int np = ks_n_all[p];
+                                                    if (mp == 0 || np == 0) continue;
+                                                    cplxdb *dst =
+                                                        ks_send_buf.data() + ks_sdispls[p] +
+                                                        ik * ks_local_count[p];
+                                                    const int *rp =
+                                                        ks_rows_all.data() + ks_row_off[p];
+                                                    const int *cp =
+                                                        ks_cols_all.data() + ks_col_off[p];
+                                                    for (int jl = 0; jl < np; ++jl)
+                                                    {
+                                                        const std::size_t gcol =
+                                                            static_cast<std::size_t>(cp[jl]);
+                                                        cplxdb *dst_col =
+                                                            dst +
+                                                            static_cast<std::size_t>(jl) *
+                                                                static_cast<std::size_t>(mp);
+                                                        for (int il = 0; il < mp; ++il)
+                                                            dst_col[il] =
+                                                                sigc_ks[static_cast<std::size_t>(
+                                                                            rp[il]) *
+                                                                            nb_sz +
+                                                                        gcol];
+                                                    }
+                                                }
+                                            }
+                                            else
+                                            {
+                                                for (std::size_t ib = 0; ib < nb_sz; ++ib)
+                                                {
+                                                    const cplxdb *t_row =
+                                                        temp_ba.data() + ib * nao_sz;
+                                                    const cplxdb *k_row = ket_ptr + ib * nao_sz;
+                                                    cplxdb acc{0.0, 0.0};
+                                                    for (std::size_t iao = 0; iao < nao_sz; ++iao)
+                                                        acc += t_row[iao] * k_row[iao];
+                                                    diag_k[ib] = acc;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 3. Gather diagonal elements to root and redistribute KS blocks if requested.
+                                const int diag_count = static_cast<int>(n_k * nb_sz);
+                                MPI_Gather(
+                                    my_diag.empty() ? &dummy_cplx : my_diag.data(), diag_count,
+                                    MPI_CXX_DOUBLE_COMPLEX,
+                                    all_diag.empty() ? &dummy_cplx : all_diag.data(), diag_count,
+                                    MPI_CXX_DOUBLE_COMPLEX, 0, comm_h.comm);
+                                if (comm_h.is_root())
+                                {
+                                    for (std::size_t r = 0; r < n_active; ++r)
+                                    {
+                                        const double freq = freqs_vec[wave + r];
+                                        const cplxdb *src_r =
+                                            all_diag.data() + r * n_k * nb_sz;
+                                        for (std::size_t ik = 0; ik < n_k; ++ik)
+                                        {
+                                            auto &diag_map =
+                                                this->sigc_diag_is_ik_f_KS[isp][static_cast<int>(ik)];
+                                            auto it = diag_map.find(freq);
+                                            const cplxdb *src_k = src_r + ik * nb_sz;
+                                            if (it == diag_map.end())
+                                            {
+                                                diag_map.emplace(
+                                                    freq, std::vector<cplxdb>(src_k, src_k + nb_sz));
+                                            }
+                                            else
+                                            {
+                                                for (std::size_t ib = 0; ib < nb_sz; ++ib)
+                                                    it->second[ib] += src_k[ib];
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (this->output_sigc_ks_mat_kf)
+                                {
+                                    const std::size_t my_ks_blk = ks_local_count[comm_h.myid];
+                                    std::size_t ks_recv_total = 0;
+                                    for (std::size_t r = 0; r < n_active; ++r)
+                                    {
+                                        const std::size_t cnt = n_k * my_ks_blk;
+                                        ks_rcounts[r] = static_cast<int>(cnt);
+                                        ks_rdispls[r] = static_cast<int>(ks_recv_total);
+                                        ks_recv_total += cnt;
+                                    }
+                                    std::vector<cplxdb> ks_recv_buf(ks_recv_total);
+                                    MPI_Alltoallv(
+                                        ks_send_buf.empty() ? &dummy_cplx : ks_send_buf.data(),
+                                        ks_scounts.data(), ks_sdispls.data(),
+                                        MPI_CXX_DOUBLE_COMPLEX,
+                                        ks_recv_buf.empty() ? &dummy_cplx : ks_recv_buf.data(),
+                                        ks_rcounts.data(), ks_rdispls.data(),
+                                        MPI_CXX_DOUBLE_COMPLEX, comm_h.comm);
+                                    const int my_ks_m = ks_m_all[comm_h.myid];
+                                    const int my_ks_n = ks_n_all[comm_h.myid];
+                                    for (std::size_t r = 0; r < n_active; ++r)
+                                    {
+                                        const double freq = freqs_vec[wave + r];
+                                        const cplxdb *src_r = ks_recv_buf.data() + ks_rdispls[r];
+                                        for (std::size_t ik = 0; ik < n_k; ++ik)
+                                        {
+                                            Matz mat_local(my_ks_m, my_ks_n, MAJOR::COL);
+                                            if (my_ks_blk > 0)
+                                                std::copy_n(src_r + ik * my_ks_blk, my_ks_blk,
+                                                            mat_local.ptr());
+                                            store_sigc_local(isp, static_cast<int>(ik), freq,
+                                                             mat_local);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!used_fast_sigc_ks)
+                    {
                     desc_nband_nband_fb.init(n_bands, n_bands, n_bands, n_bands, 0, 0);
                     auto sigc_nband_nband_fb =
                         init_local_mat<complex<double>>(desc_nband_nband_fb, MAJOR::COL);
@@ -4612,6 +5171,7 @@ void G0W0::build_sigc_matrix_KS_blacs(const std::map<int, std::map<int, std::map
                                         it->second[ib] += diag[ib];
                             }
                         }
+                    }
                     }
                     global::profiler.stop("g0w0_build_sigc_KS_rotate_kserial");
                 }

@@ -3333,170 +3333,247 @@ bool thermal_gf_all_times_are_real(
             if (static_cast<int>(i) <= j) pairs.emplace_back(static_cast<int>(i), j);
         }
 
-        struct BandEntry
-        {
-            double energy;
-            bool is_bar;
-            int ib;
-            double max_c_sq;
-            std::vector<double> amps;
-        };
-
         const std::size_t n_pairs = pairs.size();
         const std::size_t total_tasks = static_cast<std::size_t>(ns) * n_pairs;
         const double inv_nk = 1.0 / static_cast<double>(nk);
-        std::vector<double> im_bound(static_cast<std::size_t>(ns) * n_taus, 0.0);
-        std::vector<double> diag_sum(
-            static_cast<std::size_t>(ns) * n_taus * static_cast<std::size_t>(nao), 0.0);
+        const std::size_t st_count = static_cast<std::size_t>(ns) * n_taus;
+        const std::size_t nao_sz = static_cast<std::size_t>(nao);
+        const std::size_t nb_sz = static_cast<std::size_t>(nb);
+        std::vector<double> im_bound(st_count, 0.0);
+        std::vector<double> amp_max_sum(st_count, 0.0);
+        std::vector<double> basis_cond_sum(static_cast<std::size_t>(ns), 0.0);
+        std::vector<double> diag_sum(st_count * nao_sz, 0.0);
         int local_ok = 1;
 
         const auto &eskb = check_mf.get_eigenvals();
-        const double mu_ha = fd.chemical_potential_ha;
-        const std::size_t nao_sz = static_cast<std::size_t>(nao);
-        std::vector<std::complex<double>> proj_k(nao_sz * nao_sz);
-        std::vector<std::complex<double>> proj_bar(nao_sz * nao_sz);
-        std::vector<double> bar_amps(n_taus);
-
+        const cplxdb c_one{1.0, 0.0};
+        const cplxdb c_zero{0.0, 0.0};
+        std::vector<std::size_t> my_tasks;
         for (std::size_t task = static_cast<std::size_t>(comm_h.myid); task < total_tasks;
              task += static_cast<std::size_t>(comm_h.nprocs))
         {
-            const int ispin = static_cast<int>(task / n_pairs);
-            const auto [ik, ik_bar] = pairs[task % n_pairs];
-            const ComplexMatrix *wfc_k = check_mf.find_wfc(ispin, 0, ik);
-            const ComplexMatrix *wfc_bar = check_mf.find_wfc(ispin, 0, ik_bar);
-            if (!wfc_k || !wfc_bar || wfc_k->nr != nb || wfc_k->nc != nao || !wfc_k->c ||
-                wfc_bar->nr != nb || wfc_bar->nc != nao || !wfc_bar->c)
-            {
-                local_ok = 0;
-                break;
-            }
+            my_tasks.push_back(task);
+        }
 
-            std::vector<BandEntry> entries;
-            entries.reserve(static_cast<std::size_t>(ik == ik_bar ? nb : 2 * nb));
-            const auto add_side = [&](int side_k, bool is_bar, const ComplexMatrix &wfc) {
-                for (int ib = 0; ib < nb; ++ib)
+#pragma omp parallel if (my_tasks.size() > 1)
+        {
+            std::vector<double> thr_im_bound(st_count, 0.0);
+            std::vector<double> thr_amp_max(st_count, 0.0);
+            std::vector<double> thr_basis_cond(static_cast<std::size_t>(ns), 0.0);
+            std::vector<double> thr_diag_sum(st_count * nao_sz, 0.0);
+            std::vector<double> amps_k(n_taus * nb_sz, 0.0);
+            std::vector<double> amps_bar(n_taus * nb_sz, 0.0);
+            std::vector<double> amax_k(n_taus, 0.0);
+            std::vector<double> amax_bar(n_taus, 0.0);
+            std::vector<double> col_sq(nao_sz, 0.0);
+            std::vector<cplxdb> scaled_cm(nao_sz * nb_sz);
+            std::vector<cplxdb> g_k(nao_sz * nao_sz);
+            std::vector<cplxdb> g_bar(nao_sz * nao_sz);
+            int thr_ok = 1;
+
+#pragma omp for schedule(dynamic)
+            for (std::size_t idx_t = 0; idx_t < my_tasks.size(); ++idx_t)
+            {
+                if (!thr_ok) continue;
+                const std::size_t task = my_tasks[idx_t];
+                const int ispin = static_cast<int>(task / n_pairs);
+                const auto [ik, ik_bar] = pairs[task % n_pairs];
+                const ComplexMatrix *wfc_k = check_mf.find_wfc(ispin, 0, ik);
+                const ComplexMatrix *wfc_bar = check_mf.find_wfc(ispin, 0, ik_bar);
+                if (!wfc_k || !wfc_bar || wfc_k->nr != nb || wfc_k->nc != nao || !wfc_k->c ||
+                    wfc_bar->nr != nb || wfc_bar->nc != nao || !wfc_bar->c)
                 {
-                    if (!band_mask.empty() && !band_mask[static_cast<std::size_t>(ib)]) continue;
-                    const double e = eskb[ispin](side_k, ib);
-                    if (!std::isfinite(e))
-                    {
-                        local_ok = 0;
-                        return;
-                    }
-                    const std::complex<double> *row = wfc.c + static_cast<std::size_t>(ib) * nao_sz;
-                    double max_c_sq = 0.0;
-                    for (std::size_t a = 0; a < nao_sz; ++a)
-                    {
-                        const double nrm = std::norm(row[a]);
-                        if (!std::isfinite(nrm))
-                        {
-                            local_ok = 0;
-                            return;
-                        }
-                        if (nrm > max_c_sq) max_c_sq = nrm;
-                    }
-                    BandEntry entry{e, is_bar, ib, max_c_sq, std::vector<double>(n_taus, 0.0)};
-                    for (std::size_t it = 0; it < n_taus; ++it)
-                    {
-                        const double amp =
-                            check_mf.green_spectral_amplitude(ispin, side_k, ib, all_taus[it], 1.0);
-                        if (!std::isfinite(amp))
-                        {
-                            local_ok = 0;
-                            return;
-                        }
-                        entry.amps[it] = amp;
-                        const double abs_amp = std::abs(amp) * inv_nk;
-                        double *diag_row =
-                            diag_sum.data() +
-                            (static_cast<std::size_t>(ispin) * n_taus + it) * nao_sz;
-                        for (std::size_t a = 0; a < nao_sz; ++a)
-                            diag_row[a] += abs_amp * std::norm(row[a]);
-                    }
-                    entries.push_back(std::move(entry));
+                    thr_ok = 0;
+                    continue;
                 }
-            };
-            add_side(ik, false, *wfc_k);
-            if (local_ok && ik != ik_bar) add_side(ik_bar, true, *wfc_bar);
-            if (!local_ok) break;
 
-            std::sort(entries.begin(), entries.end(),
-                      [](const BandEntry &lhs, const BandEntry &rhs) {
-                          return lhs.energy < rhs.energy;
-                      });
+                const auto dx = check_kfracs[static_cast<std::size_t>(ik)].x +
+                                check_kfracs[static_cast<std::size_t>(ik_bar)].x;
+                const auto dy = check_kfracs[static_cast<std::size_t>(ik)].y +
+                                check_kfracs[static_cast<std::size_t>(ik_bar)].y;
+                const auto dz = check_kfracs[static_cast<std::size_t>(ik)].z +
+                                check_kfracs[static_cast<std::size_t>(ik_bar)].z;
+                const double delta_k =
+                    std::max(std::abs(dx - std::round(dx)),
+                             std::max(std::abs(dy - std::round(dy)), std::abs(dz - std::round(dz))));
 
-            const std::size_t n_ent = entries.size();
-            for (std::size_t s = 0; s < n_ent;)
-            {
-                const double e0 = entries[s].energy;
-                const double e_tol = 1.0e-12 * std::max(1.0, std::abs(e0 - mu_ha));
-                std::size_t e = s + 1;
-                while (e < n_ent)
+                double max_col_sq_k = 0.0;
+                double max_col_sq_bar = 0.0;
+                const int n_sides = (ik == ik_bar) ? 1 : 2;
+                for (int side = 0; side < n_sides && thr_ok; ++side)
                 {
-                    if (std::abs(entries[e].energy - e0) > e_tol) break;
-                    bool amp_close = true;
-                    for (std::size_t it = 0; it < n_taus; ++it)
+                    const int side_k = (side == 0) ? ik : ik_bar;
+                    const ComplexMatrix &wfc = (side == 0) ? *wfc_k : *wfc_bar;
+                    auto &amps_side = (side == 0) ? amps_k : amps_bar;
+                    auto &amax_side = (side == 0) ? amax_k : amax_bar;
+                    std::fill(amps_side.begin(), amps_side.end(), 0.0);
+                    std::fill(amax_side.begin(), amax_side.end(), 0.0);
+                    std::fill(col_sq.begin(), col_sq.end(), 0.0);
+
+                    for (int ib = 0; ib < nb; ++ib)
                     {
-                        if (std::abs(entries[e].amps[it] - entries[s].amps[it]) > 1.0e-12)
+                        if (!std::isfinite(eskb[ispin](side_k, ib)))
                         {
-                            amp_close = false;
+                            thr_ok = 0;
                             break;
                         }
-                    }
-                    if (!amp_close) break;
-                    ++e;
-                }
+                        const cplxdb *row = wfc.c + static_cast<std::size_t>(ib) * nao_sz;
+                        const bool active =
+                            band_mask.empty() || band_mask[static_cast<std::size_t>(ib)];
+                        for (std::size_t a = 0; a < nao_sz; ++a)
+                        {
+                            if (!std::isfinite(row[a].real()) || !std::isfinite(row[a].imag()))
+                            {
+                                thr_ok = 0;
+                                break;
+                            }
+                            if (active) col_sq[a] += std::norm(row[a]);
+                        }
+                        if (!thr_ok || !active) continue;
 
-                std::fill(proj_k.begin(), proj_k.end(), std::complex<double>{0.0, 0.0});
-                if (ik != ik_bar)
-                    std::fill(proj_bar.begin(), proj_bar.end(), std::complex<double>{0.0, 0.0});
-                std::fill(bar_amps.begin(), bar_amps.end(), 0.0);
-                for (std::size_t m = s; m < e; ++m)
-                {
-                    const auto &ent = entries[m];
-                    for (std::size_t it = 0; it < n_taus; ++it) bar_amps[it] += ent.amps[it];
-                    const std::complex<double> *row =
-                        (ent.is_bar ? wfc_bar->c : wfc_k->c) +
-                        static_cast<std::size_t>(ent.ib) * nao_sz;
-                    auto &target = ent.is_bar ? proj_bar : proj_k;
+                        for (std::size_t it = 0; it < n_taus; ++it)
+                        {
+                            const double amp = check_mf.green_spectral_amplitude(
+                                ispin, side_k, ib, all_taus[it], 1.0);
+                            if (!std::isfinite(amp))
+                            {
+                                thr_ok = 0;
+                                break;
+                            }
+                            amps_side[it * nb_sz + static_cast<std::size_t>(ib)] = amp;
+                            const double abs_amp = std::abs(amp);
+                            if (abs_amp > amax_side[it]) amax_side[it] = abs_amp;
+                            const double weighted_amp = abs_amp * inv_nk;
+                            double *diag_row =
+                                thr_diag_sum.data() +
+                                (static_cast<std::size_t>(ispin) * n_taus + it) * nao_sz;
+                            for (std::size_t a = 0; a < nao_sz; ++a)
+                                diag_row[a] += weighted_amp * std::norm(row[a]);
+                        }
+                        if (!thr_ok) break;
+                    }
+                    if (!thr_ok) break;
+                    double side_col_max = 0.0;
                     for (std::size_t a = 0; a < nao_sz; ++a)
                     {
-                        const std::complex<double> ca = row[a];
-                        auto *dst_row = target.data() + a * nao_sz;
-                        for (std::size_t b = 0; b < nao_sz; ++b)
-                            dst_row[b] += ca * std::conj(row[b]);
+                        if (!std::isfinite(col_sq[a]))
+                        {
+                            thr_ok = 0;
+                            break;
+                        }
+                        if (col_sq[a] > side_col_max) side_col_max = col_sq[a];
                     }
+                    if (side == 0)
+                        max_col_sq_k = side_col_max;
+                    else
+                        max_col_sq_bar = side_col_max;
                 }
-                const double inv_cnt = 1.0 / static_cast<double>(e - s);
-                for (std::size_t it = 0; it < n_taus; ++it) bar_amps[it] *= inv_cnt;
+                if (!thr_ok) continue;
 
-                double proj_err = 0.0;
-                if (ik == ik_bar)
-                {
-                    for (std::size_t idx = 0; idx < nao_sz * nao_sz; ++idx)
-                        proj_err = std::max(proj_err, std::abs(proj_k[idx].imag()));
-                }
-                else
-                {
-                    for (std::size_t idx = 0; idx < nao_sz * nao_sz; ++idx)
-                        proj_err = std::max(proj_err, std::abs(proj_k[idx] - std::conj(proj_bar[idx])));
-                }
-
+                thr_basis_cond[static_cast<std::size_t>(ispin)] +=
+                    inv_nk * (max_col_sq_k + (ik != ik_bar ? max_col_sq_bar : 0.0));
                 for (std::size_t it = 0; it < n_taus; ++it)
                 {
-                    double intra_err = 0.0;
-                    for (std::size_t m = s; m < e; ++m)
-                        intra_err += std::abs(entries[m].amps[it] - bar_amps[it]) * entries[m].max_c_sq;
-                    im_bound[static_cast<std::size_t>(ispin) * n_taus + it] +=
-                        inv_nk * (std::abs(bar_amps[it]) * proj_err + intra_err);
+                    const std::size_t st = static_cast<std::size_t>(ispin) * n_taus + it;
+                    thr_amp_max[st] +=
+                        inv_nk * (amax_k[it] + (ik != ik_bar ? amax_bar[it] : 0.0));
+
+                    if (amax_k[it] == 0.0)
+                    {
+                        std::fill(g_k.begin(), g_k.end(), c_zero);
+                    }
+                    else
+                    {
+                        const double *ak = amps_k.data() + it * nb_sz;
+                        for (std::size_t ib = 0; ib < nb_sz; ++ib)
+                        {
+                            const double sc = ak[ib];
+                            const cplxdb *src_col = wfc_k->c + ib * nao_sz;
+                            cplxdb *dst_col = scaled_cm.data() + ib * nao_sz;
+                            if (sc == 0.0)
+                                std::fill_n(dst_col, nao_sz, c_zero);
+                            else
+                                for (std::size_t a = 0; a < nao_sz; ++a) dst_col[a] = sc * src_col[a];
+                        }
+                        LapackConnector::gemm_f('N', 'C', nao, nao, nb, c_one, scaled_cm.data(),
+                                                nao, wfc_k->c, nao, c_zero, g_k.data(), nao);
+                    }
+
+                    double pair_err = 0.0;
+                    if (ik == ik_bar)
+                    {
+                        double g_abs_max = 0.0;
+                        for (std::size_t idx = 0; idx < nao_sz * nao_sz; ++idx)
+                        {
+                            pair_err = std::max(pair_err, std::abs(g_k[idx].imag()));
+                            g_abs_max = std::max(g_abs_max, std::abs(g_k[idx]));
+                        }
+                        pair_err += PI * r_max * delta_k * g_abs_max;
+                    }
+                    else
+                    {
+                        if (amax_bar[it] == 0.0)
+                        {
+                            std::fill(g_bar.begin(), g_bar.end(), c_zero);
+                        }
+                        else
+                        {
+                            const double *ab = amps_bar.data() + it * nb_sz;
+                            for (std::size_t ib = 0; ib < nb_sz; ++ib)
+                            {
+                                const double sc = ab[ib];
+                                const cplxdb *src_col = wfc_bar->c + ib * nao_sz;
+                                cplxdb *dst_col = scaled_cm.data() + ib * nao_sz;
+                                if (sc == 0.0)
+                                    std::fill_n(dst_col, nao_sz, c_zero);
+                                else
+                                    for (std::size_t a = 0; a < nao_sz; ++a)
+                                        dst_col[a] = sc * src_col[a];
+                            }
+                            LapackConnector::gemm_f('N', 'C', nao, nao, nb, c_one,
+                                                    scaled_cm.data(), nao, wfc_bar->c, nao, c_zero,
+                                                    g_bar.data(), nao);
+                        }
+                        double g_bar_max = 0.0;
+                        for (std::size_t idx = 0; idx < nao_sz * nao_sz; ++idx)
+                        {
+                            pair_err =
+                                std::max(pair_err, std::abs(g_k[idx] - std::conj(g_bar[idx])));
+                            g_bar_max = std::max(g_bar_max, std::abs(g_bar[idx]));
+                        }
+                        pair_err += TWO_PI * r_max * delta_k * g_bar_max;
+                    }
+                    if (!std::isfinite(pair_err))
+                    {
+                        thr_ok = 0;
+                        break;
+                    }
+                    thr_im_bound[st] += inv_nk * pair_err;
                 }
-                s = e;
+            }
+
+#pragma omp critical
+            {
+                if (!thr_ok) local_ok = 0;
+                for (std::size_t i = 0; i < st_count; ++i)
+                {
+                    im_bound[i] += thr_im_bound[i];
+                    amp_max_sum[i] += thr_amp_max[i];
+                }
+                for (std::size_t i = 0; i < static_cast<std::size_t>(ns); ++i)
+                    basis_cond_sum[i] += thr_basis_cond[i];
+                for (std::size_t i = 0; i < thr_diag_sum.size(); ++i)
+                    diag_sum[i] += thr_diag_sum[i];
             }
         }
 
         MPI_Allreduce(MPI_IN_PLACE, &local_ok, 1, MPI_INT, MPI_MIN, comm_h.comm);
         if (!local_ok) return false;
         MPI_Allreduce(MPI_IN_PLACE, im_bound.data(), static_cast<int>(im_bound.size()),
+                      MPI_DOUBLE, MPI_SUM, comm_h.comm);
+        MPI_Allreduce(MPI_IN_PLACE, amp_max_sum.data(), static_cast<int>(amp_max_sum.size()),
+                      MPI_DOUBLE, MPI_SUM, comm_h.comm);
+        MPI_Allreduce(MPI_IN_PLACE, basis_cond_sum.data(), static_cast<int>(basis_cond_sum.size()),
                       MPI_DOUBLE, MPI_SUM, comm_h.comm);
         MPI_Allreduce(MPI_IN_PLACE, diag_sum.data(), static_cast<int>(diag_sum.size()),
                       MPI_DOUBLE, MPI_SUM, comm_h.comm);
@@ -3515,10 +3592,15 @@ bool thermal_gf_all_times_are_real(
                 diag_scale[it] = row_max;
                 global_diag_max = std::max(global_diag_max, row_max);
             }
+            const double basis_cond = basis_cond_sum[static_cast<std::size_t>(ispin)];
             for (std::size_t it = 0; it < n_taus; ++it)
             {
-                const double scale = std::max(diag_scale[it], 1.0e-15 * global_diag_max);
-                if (im_bound[static_cast<std::size_t>(ispin) * n_taus + it] > 1.0e-12 * scale)
+                const std::size_t st = static_cast<std::size_t>(ispin) * n_taus + it;
+                const double cond_scale = amp_max_sum[st] * basis_cond;
+                const double scale =
+                    std::max(std::max(diag_scale[it], cond_scale), 1.0e-15 * global_diag_max);
+                if (!std::isfinite(im_bound[st]) || !std::isfinite(scale) ||
+                    im_bound[st] > 1.0e-12 * scale)
                     return false;
             }
         }

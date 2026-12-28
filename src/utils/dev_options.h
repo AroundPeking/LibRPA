@@ -44,6 +44,10 @@ struct DevOptions
     bool wing_gpu;
     bool headwing_fast_full_bz;
     bool exx_gpu;
+    bool sigc_ks_fast;
+    bool chi0_q_batch_auto;
+    bool chi0_q_batch_auto_gpu;
+    bool wc_q_pool;
 
     //! Prototype coupling constant of finite-temperature AC-RPA, in [0, 1].
     double rpa_lambda;

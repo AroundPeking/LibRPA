@@ -728,6 +728,10 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_bool(dev_opts, wing_gpu);
     _parse_bool(dev_opts, headwing_fast_full_bz);
     _parse_bool(dev_opts, exx_gpu);
+    _parse_bool(dev_opts, sigc_ks_fast);
+    _parse_bool(dev_opts, chi0_q_batch_auto);
+    _parse_bool(dev_opts, chi0_q_batch_auto_gpu);
+    _parse_bool(dev_opts, wc_q_pool);
     _parse_double(dev_opts, rpa_lambda);
     if (dev_opts.tetra_image_factor <= 0 || dev_opts.tetra_image_factor % 2 == 0)
         throw std::runtime_error("tetra_image_factor must be a positive odd integer");

@@ -53,9 +53,7 @@
 #include "utils_atomic_basis_blacs.h"
 #ifdef LIBRPA_USE_LIBRI
 #include "../utils/libri_contraction_device.h"
-#ifdef LIBRPA_USE_LIBGDLA
 #include "chi0_q_batch.h"
-#endif
 #include <RI/physics/RPA.h>
 #endif
 #include <array>
@@ -2404,6 +2402,13 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     const bool use_delayed_ft_shrink =
         use_shrink_chi && (global::dev_opts.use_delayed_ft_shrink || use_tetra_unfolded_grid);
     const double spin_scale = chi0_spacetime_spin_scale(mf.get_n_spinor(), mf.get_n_spins());
+    int auto_chi0_q_batch_flags[2] = {
+        global::dev_opts.chi0_q_batch_auto ? 1 : 0,
+        global::dev_opts.chi0_q_batch_auto_gpu ? 1 : 0,
+    };
+    MPI_Bcast(auto_chi0_q_batch_flags, 2, MPI_INT, 0, comm_h.comm);
+    const bool allow_auto_chi0_q_batch = (auto_chi0_q_batch_flags[0] != 0);
+    const bool allow_auto_chi0_q_batch_gpu = (auto_chi0_q_batch_flags[1] != 0);
 #ifndef LIBRPA_USE_LIBGDLA
     if (request_gdla) throw LIBRPA_RUNTIME_ERROR("LibGDLA chi0 requires LIBRPA_USE_LIBGDLA=ON");
 #endif
@@ -3063,25 +3068,28 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
                     map<double, map<Vector3_Order<double>, atom_mapping<ComplexMatrix>::pair_t_old>>
                         chi0_tau_q;
                     bool batched = false;
-#ifdef LIBRPA_USE_LIBGDLA
                     if constexpr (std::is_same_v<Tdata, double>)
                     {
-                        if ((global::dev_opts.use_chi0_q_batch || global::dev_opts.use_gpu_q_batch) &&
-                            gdla_periodic_rpa)
+                        const bool enable_q_batch =
+                            (allow_auto_chi0_q_batch || global::dev_opts.use_chi0_q_batch ||
+                             global::dev_opts.use_gpu_q_batch) &&
+                            release_input && mf.get_n_spinor() == 1;
+                        const bool use_gpu_q_batch =
+                            global::dev_opts.use_gpu_q_batch ||
+                            (use_gpu && allow_auto_chi0_q_batch_gpu);
+                        if (enable_q_batch)
                         {
                             profiler.start("chi0_q_batch", "Batched Fourier transform and ABF shrink");
                             batched = chi0_q_batch::transform(
                                 chi0s_IJR, qlist, atpairs_ABF, pbc.latvec, mf.get_n_spins(), sinvS,
                                 abf_Cs, atbasis_abf, blacs_ctxt_h, collect_max_bytes,
-                                chi0_tau_q[tau_target], period_array,
-                                global::dev_opts.use_gpu_q_batch);
+                                chi0_tau_q[tau_target], period_array, use_gpu_q_batch);
                             profiler.stop("chi0_q_batch");
                             if (batched && release_input) chi0s_IJR.clear();
                             else if (!batched)
                                 global::ofs_myid << "chi0 q batch unavailable, using ScaLAPACK\n";
                         }
                     }
-#endif
                     if (!batched)
                     {
                         profiler.start("chi0_libri_routing_ft_Rq");
@@ -4650,14 +4658,30 @@ void Chi0::unfold_abfs_Wc_q(
     using global::profiler;
     using global::ofs_myid;
 
-#if defined(LIBRPA_USE_LIBRI) && defined(LIBRPA_USE_LIBGDLA)
-    if (global::dev_opts.use_wc_q_batch || global::dev_opts.use_gpu_q_batch)
+#ifdef LIBRPA_USE_LIBRI
     {
-        const std::size_t limit = libri_collect_max_bytes > 0 ? libri_collect_max_bytes : 0;
-        if (chi0_q_batch::unfold(Wc_q, qlist, sinvS, abf_unfold, atbasis_abf, blacs_ctxt_h,
-                                 limit, global::dev_opts.use_gpu_q_batch))
-            return;
-        ofs_myid << "Wc q batch unavailable, using ScaLAPACK\n";
+        int unfold_q_batch_flags[2] = {
+            global::dev_opts.chi0_q_batch_auto ? 1 : 0,
+            global::dev_opts.chi0_q_batch_auto_gpu ? 1 : 0,
+        };
+        const auto &unfold_comm = blacs_ctxt_h.comm_h();
+        MPI_Bcast(unfold_q_batch_flags, 2, MPI_INT, 0, unfold_comm.comm);
+        const bool enable_unfold_q_batch =
+            unfold_q_batch_flags[0] != 0 || global::dev_opts.use_wc_q_batch ||
+            global::dev_opts.use_gpu_q_batch;
+        bool use_gpu_unfold_q_batch = global::dev_opts.use_gpu_q_batch;
+#if defined(LIBRPA_USE_DDLA) && (defined(LIBRPA_USE_HIP) || defined(LIBRPA_USE_CUDA))
+        if (unfold_q_batch_flags[1] != 0 && blacs_ctxt_h.ddla_handle != nullptr)
+            use_gpu_unfold_q_batch = true;
+#endif
+        if (enable_unfold_q_batch)
+        {
+            const std::size_t limit = libri_collect_max_bytes > 0 ? libri_collect_max_bytes : 0;
+            if (chi0_q_batch::unfold(Wc_q, qlist, sinvS, abf_unfold, atbasis_abf, blacs_ctxt_h,
+                                     limit, use_gpu_unfold_q_batch))
+                return;
+            ofs_myid << "Wc q batch unavailable, using ScaLAPACK\n";
+        }
     }
 #endif
 

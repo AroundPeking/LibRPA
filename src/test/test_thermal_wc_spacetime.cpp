@@ -790,6 +790,204 @@ void check_grouped_stream_even_and_asymmetric(const MpiCommHandler& comm)
             },
             false);
     }
+    // Case 11: large-scale real Wc (1e4) with 1e-11-level rounding noise (im/scale ~ 1e-15)
+    // must be certified real rather than rejected by an unscaled 1e-12 cutoff.
+    {
+        const auto pbc1 = make_pbc(1, 1, 1);
+        const auto transform =
+            ThermalGWTransform::from_quadrature(4.0, {1.0, 3.0}, {2.0, 2.0}, {0}, {0});
+        WcFrequency wc;
+        Matz m(2, 2, COL);
+        m(0, 0) = Complex(1.0e4, 1.2e-11);
+        m(1, 1) = Complex(-5.0e3, -8.0e-12);
+        m(0, 1) = Complex(2.5e3, 4.0e-12);
+        m(1, 0) = Complex(2.5e3, -4.0e-12);
+        wc[0.0].emplace(pbc1.klist_full.front(), std::move(m));
+        auto input = wc;
+        bool saw_slice = false;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc1, transform, pbc1.Rlist,
+            [&](const std::vector<std::size_t>&, bool all_real,
+                std::map<Vector3_Order<int>, Matz>&&)
+            {
+                saw_slice = true;
+                require(all_real,
+                        "large-scale real Wc with 1e-15 relative imaginary noise was rejected");
+            },
+            false);
+        require(saw_slice, "large-scale real Wc test did not emit a slice");
+    }
+    // Case 12: room-temperature (beta = 1052 Ha^-1) metallic-scale even Wc (~5e3) with 1-ULP
+    // (~1.5e-12) +/-omega rounding must even-fold, certify real, and pair KMS mirror slices.
+    {
+        const auto pbc1 = make_pbc(1, 1, 1);
+        const double beta = 1052.0;
+        const auto transform = ThermalGWTransform::from_quadrature(
+            beta, {1.0, 0.5 * beta, beta - 1.0}, {0.25 * beta, 0.5 * beta, 0.25 * beta},
+            {-1, 0, 1}, {0, -1});
+        const auto freqs = transform.get_bosonic_frequencies_ha();
+        const auto b_idx = transform.get_bosonic_indices();
+        WcFrequency wc;
+        const auto q0 = pbc1.klist_full.front();
+        for (std::size_t m = 0; m < freqs.size(); ++m)
+        {
+            Matz mat(2, 2, COL);
+            mat(0, 0) = Complex(-8.0e3, 0.0);
+            mat(1, 1) = Complex(-3.0e3, 0.0);
+            const double ulp_noise = (b_idx[m] > 0) ? 1.5e-12 : 0.0;
+            mat(0, 1) = Complex(2.0e3 + ulp_noise, 0.0);
+            mat(1, 0) = Complex(2.0e3 + ulp_noise, 0.0);
+            wc[freqs[m]].emplace(q0, std::move(mat));
+        }
+        auto input = wc;
+        std::size_t groups_seen = 0;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc1, transform, pbc1.Rlist,
+            [&](const std::vector<std::size_t>&, bool all_real,
+                std::map<Vector3_Order<int>, Matz>&&)
+            {
+                require(all_real, "room-temperature metallic even Wc was not certified real");
+                ++groups_seen;
+            },
+            false);
+        require(groups_seen == 2,
+                "room-temperature metallic KMS mirror time rows failed to group into 2 slices");
+    }
+    // Case 13: symmetry-cancelled zero off-diagonal (1.5e-11 +/- 1.2e-11i rounding noise next to
+    // -8e3 and -2e2 diagonals) + decayed high-frequency (eps^-1 - I) mode (~1.5e-13 noise)
+    // must even-fold, certify all_real == true, and pair KMS mirror slices.
+    {
+        const auto pbc1 = make_pbc(1, 1, 1);
+        const double beta = 1052.0;
+        const auto transform = ThermalGWTransform::from_quadrature(
+            beta, {1.0, 0.5 * beta, beta - 1.0}, {0.25 * beta, 0.5 * beta, 0.25 * beta},
+            {-2, -1, 0, 1, 2}, {0, -1});
+        const auto freqs = transform.get_bosonic_frequencies_ha();
+        const auto b_idx = transform.get_bosonic_indices();
+        WcFrequency wc;
+        const auto q0 = pbc1.klist_full.front();
+        for (std::size_t m = 0; m < freqs.size(); ++m)
+        {
+            Matz mat(2, 2, COL);
+            if (std::abs(b_idx[m]) == 2)
+            {
+                const double sgn = (b_idx[m] > 0) ? 1.0 : -1.0;
+                mat(0, 0) = Complex(-1.0e-7, 0.0);
+                mat(1, 1) = Complex(-5.0e-8, 0.0);
+                mat(0, 1) = Complex(1.2e-13 * sgn, 1.5e-13);
+                mat(1, 0) = Complex(-0.9e-13 * sgn, -1.1e-13);
+            }
+            else
+            {
+                const double sgn = (b_idx[m] > 0) ? 1.0 : (b_idx[m] < 0 ? -1.0 : 0.5);
+                mat(0, 0) = Complex(-8.0e3, 1.0e-12 * sgn);
+                mat(1, 1) = Complex(-2.0e2, -0.5e-12 * sgn);
+                mat(0, 1) = Complex(1.5e-11 * sgn, 1.2e-11);
+                mat(1, 0) = Complex(-0.8e-11 * sgn, -0.9e-11);
+            }
+            wc[freqs[m]].emplace(q0, std::move(mat));
+        }
+        auto input = wc;
+        std::size_t groups_seen = 0;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, input, pbc1, transform, pbc1.Rlist,
+            [&](const std::vector<std::size_t>&, bool all_real,
+                std::map<Vector3_Order<int>, Matz>&&)
+            {
+                require(all_real,
+                        "symmetry-cancelled off-diagonal metallic Wc was not certified real");
+                ++groups_seen;
+            },
+            false);
+        require(groups_seen == 2,
+                "symmetry-cancelled off-diagonal metallic Wc failed to fold KMS mirror slices");
+    }
+    // Case 14: sparse-ir-conditioned folded bosonic matrix (~1e-3 low-freq weight carrying
+    // ~4e-14i SVD pseudoinverse noise next to ~186 high-freq weight + 6e-12*row_max high-freq KMS
+    // mirror discrepancy) on a 2D consecutive BLACS grid (where off-diagonal MPI ranks own zero
+    // diagonal elements) must certify all_real == true and pair KMS mirror time slices.
+    {
+        const auto pbc1 = make_pbc(1, 1, 1);
+        const double beta = 1052.58;
+        ComplexMatrix bmat(3, 3), fmat(1, 3);
+        // Columns correspond to bosonic_indices {-76696, 0, +76696}:
+        // row 0 (tau_0) and row 2 (beta - tau_0) have ||row||_inf ~ 186 at |m|=76696 (where
+        // Wc ~ 1e-6) and ~9.5e-4 at m=0 (where Wc ~ -8e3), with ~4e-14i SVD noise at m=0 and
+        // ~6e-12*row_max mirror discrepancy at |m|=76696.
+        bmat(0, 0) = Complex(93.2125, -3.30e-12);
+        bmat(0, 1) = Complex(9.5004e-4, 4.20e-14);
+        bmat(0, 2) = Complex(93.2125, -3.33e-12);
+        bmat(1, 0) = Complex(-6.48e-3, 5.0e-17);
+        bmat(1, 1) = Complex(9.5004e-4, 6.0e-17);
+        bmat(1, 2) = Complex(-6.48e-3, 6.0e-17);
+        bmat(2, 0) = Complex(93.2125 + 5.6e-10, 3.29e-12);
+        bmat(2, 1) = Complex(9.5004e-4 + 1.0e-15, -4.15e-14);
+        bmat(2, 2) = Complex(93.2125 + 5.6e-10, 3.31e-12);
+        fmat(0, 0) = Complex(0.25 * beta, 0.0);
+        fmat(0, 1) = Complex(0.50 * beta, 0.0);
+        fmat(0, 2) = Complex(0.25 * beta, 0.0);
+        const ThermalGWTransform transform(beta, {1.0e-3, 0.5 * beta, beta - 1.0e-3},
+                                           {-76696, 0, 76696}, {0}, bmat, fmat);
+        const auto freqs = transform.get_bosonic_frequencies_ha();
+        const auto b_idx = transform.get_bosonic_indices();
+
+        BlacsCtxtHandler blacs(comm.comm);
+        blacs.init();
+        blacs.set_square_grid();
+        ArrayDesc desc(blacs);
+        desc.init_square_blk(4, 4, 0, 0);
+
+        WcFrequency wc;
+        const auto q0 = pbc1.klist_full.front();
+        // Realistic R-space scales (~25 Ha^-1 after 1/N_q averaging) with ~2.5e-11i (~1e-12 *
+        // max|Re|) q-star RSH/mesh symmetry-unfolding residual at m=0 and ~1e-11i dielectric-
+        // inversion residual persisting at |m|=76696 where Re(Wc) ~ 1e-6.
+        const std::array<double, 4> diag_lo{{-25.0, -18.0, -6.0, -4.0}};
+        const std::array<double, 4> diag_hi{{-1.2e-6, -8.0e-7, -5.0e-8, -3.0e-8}};
+        for (std::size_t m = 0; m < freqs.size(); ++m)
+        {
+            if (b_idx[m] < 0) continue;  // positive_even_only = true
+            Matz mat(desc.m_loc(), desc.n_loc(), COL);
+            const bool hi = (b_idx[m] > 0);
+            for (int j = 0; j < desc.n_loc(); ++j)
+            {
+                const int gc = desc.indx_l2g_c(j);
+                for (int i = 0; i < desc.m_loc(); ++i)
+                {
+                    const int gr = desc.indx_l2g_r(i);
+                    if (gr == gc)
+                    {
+                        mat(i, j) = Complex(hi ? diag_hi[static_cast<std::size_t>(gr)]
+                                               : diag_lo[static_cast<std::size_t>(gr)],
+                                            hi ? 1.0e-11 : 2.5e-11);
+                    }
+                    else
+                    {
+                        // Off-diagonal Ni-O block (sole resident data on BLACS ranks (0,1) & (1,0))
+                        // vanishes by crystal symmetry up to ~1.5e-11 unfolding/cancellation noise.
+                        const double sgn = (gr < gc) ? 1.0 : -1.0;
+                        mat(i, j) =
+                            hi ? Complex(8.0e-12 * sgn, -1.0e-11 * sgn)
+                               : Complex(1.4e-11 * sgn, 1.8e-11 * sgn);
+                    }
+                }
+            }
+            wc[freqs[m]].emplace(q0, std::move(mat));
+        }
+        std::size_t groups_seen = 0;
+        thermal_Wc_freq_q_to_tau_R_stream_grouped(
+            comm, wc, pbc1, transform, pbc1.Rlist,
+            [&](const std::vector<std::size_t>&, bool all_real,
+                std::map<Vector3_Order<int>, Matz>&&)
+            {
+                require(all_real,
+                        "2D-BLACS sparse-ir metallic Wc failed real-slice certification");
+                ++groups_seen;
+            },
+            true, &desc);
+        require(groups_seen == 2,
+                "2D-BLACS sparse-ir metallic Wc failed to pair KMS mirror slices");
+    }
 }
 
 void check_unfolded_rlist_preserves_bvk_values(const MpiCommHandler& comm)

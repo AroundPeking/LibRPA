@@ -1,6 +1,7 @@
 #include "thermal_gw_prepare.h"
 
 #include <cmath>
+#include <limits>
 #include <set>
 #include <stdexcept>
 
@@ -164,6 +165,47 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
         bool freq_hermitian = false;
         if (frequency > 0)
         {
+            const int m_glob = output_desc.m();
+            const int m_loc = output_desc.m_loc();
+            const int n_loc = output_desc.n_loc();
+            std::vector<int> loc_rows(static_cast<std::size_t>(std::max(0, m_loc)));
+            std::vector<int> loc_cols(static_cast<std::size_t>(std::max(0, n_loc)));
+            for (int i = 0; i < m_loc; ++i)
+                loc_rows[static_cast<std::size_t>(i)] = output_desc.indx_l2g_r(i);
+            for (int j = 0; j < n_loc; ++j)
+                loc_cols[static_cast<std::size_t>(j)] = output_desc.indx_l2g_c(j);
+            const std::size_t m_sz = static_cast<std::size_t>(std::max(0, m_glob));
+            const bool rc_fits_int =
+                m_sz > 0 &&
+                m_sz <= static_cast<std::size_t>(std::numeric_limits<int>::max()) /
+                            std::max<std::size_t>(1, input_q.size());
+            std::vector<double> rc_max(rc_fits_int ? m_sz * input_q.size() : 0, 0.0);
+            if (rc_fits_int)
+            {
+                for (std::size_t iq = 0; iq < input_q.size(); ++iq)
+                {
+                    const auto &val = unfolded_row.at(input_q[iq]);
+                    if (val.size() == 0) continue;
+                    double *q_rc = rc_max.data() + iq * m_sz;
+                    for (int j = 0; j < n_loc; ++j)
+                    {
+                        const std::size_t gc =
+                            static_cast<std::size_t>(loc_cols[static_cast<std::size_t>(j)]);
+                        for (int i = 0; i < m_loc; ++i)
+                        {
+                            const std::size_t gr =
+                                static_cast<std::size_t>(loc_rows[static_cast<std::size_t>(i)]);
+                            const double av = std::abs(val(i, j));
+                            if (av > q_rc[gr]) q_rc[gr] = av;
+                            if (av > q_rc[gc]) q_rc[gc] = av;
+                        }
+                    }
+                }
+                if (!rc_max.empty())
+                    MPI_Allreduce(MPI_IN_PLACE, rc_max.data(), static_cast<int>(rc_max.size()),
+                                  MPI_DOUBLE, MPI_MAX, comm_h.comm);
+            }
+
             int freq_hermitian_local = 1;
             for (std::size_t iq = 0; iq < input_q.size(); ++iq)
             {
@@ -174,15 +216,28 @@ ThermalWcQMap prepare_thermal_wc(const MpiCommHandler &comm_h, const ThermalWcQM
                                              adjoint.ptr(), 1, 1, output_desc.desc);
                 if (freq_hermitian_local && value.size() > 0)
                 {
-                    const cplxdb *v_ptr = value.ptr();
-                    const cplxdb *a_ptr = adjoint.ptr();
-                    for (std::size_t i = 0; i < value.size(); ++i)
+                    const double *q_rc = rc_fits_int ? (rc_max.data() + iq * m_sz) : nullptr;
+                    for (int j = 0; j < n_loc && freq_hermitian_local; ++j)
                     {
-                        const double d = std::abs(a_ptr[i] - v_ptr[i]);
-                        if (d > 1.0e-12 * std::abs(v_ptr[i]) + 1.0e-15 || d > 1.0e-12)
+                        const std::size_t gc =
+                            static_cast<std::size_t>(loc_cols[static_cast<std::size_t>(j)]);
+                        for (int i = 0; i < m_loc; ++i)
                         {
-                            freq_hermitian_local = 0;
-                            break;
+                            const std::size_t gr =
+                                static_cast<std::size_t>(loc_rows[static_cast<std::size_t>(i)]);
+                            const cplxdb v_ij = value(i, j);
+                            const cplxdb a_ij = adjoint(i, j);
+                            const double d = std::abs(a_ij - v_ij);
+                            const double rc_scale =
+                                q_rc ? std::sqrt(q_rc[gr] * q_rc[gc]) : 0.0;
+                            const double scale =
+                                std::max(1.0, std::max(std::max(std::abs(v_ij), std::abs(a_ij)),
+                                                       rc_scale));
+                            if (d > 1.0e-12 * scale)
+                            {
+                                freq_hermitian_local = 0;
+                                break;
+                            }
                         }
                     }
                 }
