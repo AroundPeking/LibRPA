@@ -64,6 +64,29 @@ bool wing_gpu_enabled_by_env()
     return true;
 }
 
+bool wing_fast_path_enabled_by_env(const MpiCommHandler &comm_h)
+{
+    int enabled = 1;
+    if (comm_h.is_root())
+    {
+        const char *val = std::getenv("LIBRPA_HEADWING_FAST_FULL_BZ");
+        if (val && std::strcmp(val, "0") == 0) enabled = 0;
+    }
+    MPI_Bcast(&enabled, 1, MPI_INT, 0, comm_h.comm);
+    return enabled != 0;
+}
+
+void allreduce_sum_complex_chunked(std::vector<std::complex<double>> &buf, MPI_Comm comm)
+{
+    constexpr std::size_t kChunkMax =
+        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    for (std::size_t off = 0; off < buf.size(); off += kChunkMax)
+    {
+        const int chunk = static_cast<int>(std::min(kChunkMax, buf.size() - off));
+        MPI_Allreduce(MPI_IN_PLACE, buf.data() + off, chunk, MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm);
+    }
+}
+
 // Batched GPU contraction for the undistributed head/wing fast paths:
 //   T_wa = X_wa * W        (n_states x n_basis)
 //   M_wa += W^H * T_wa     (n_basis  x n_basis)
@@ -3382,7 +3405,9 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
             checked_static_body_audit_vertex_count(n_spin, nk, n_abf, n_states), 0.0);
     }
 
-    if (!use_kblacs && !debug && !static_body_audit)
+    const bool allow_fast_full_bz =
+        !use_kblacs && !debug && !static_body_audit && wing_fast_path_enabled_by_env(comm_h);
+    if (allow_fast_full_bz)
     {
         // Fast exact contraction path for undistributed (!use_kblacs) full-BZ wing:
         // Matches cal_wing_symmetric by forming M_plus(k, i, j, w, alpha) once per k-point,
@@ -3455,6 +3480,21 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
         const std::size_t n_bb = as_size(n_basis) * as_size(n_basis);
 
         auto gpu_wing = WingDeviceContraction::create(wing_blacs_h, n_states, n_basis, n_wa_total);
+        int bad_wfc_local = 0;
+        for (const int ik : kpoints_local)
+            for (int isp = 0; isp != n_spin && !bad_wfc_local; ++isp)
+                for (int is1 = 0; is1 != n_spinor && !bad_wfc_local; ++is1)
+                {
+                    const ComplexMatrix *wfc = meanfield_df.find_wfc(isp, is1, ik);
+                    if (wfc == nullptr || wfc->nr != n_states || wfc->nc != n_basis)
+                        bad_wfc_local = 1;
+                }
+        int bad_wfc = 0;
+        MPI_Allreduce(&bad_wfc_local, &bad_wfc, 1, MPI_INT, MPI_MAX, comm_h.comm);
+        if (bad_wfc)
+            throw LIBRPA_RUNTIME_ERROR(
+                "full-BZ fast head/wing rotation requires every rank to own every wave function");
+
         for (const int ik : kpoints_local)
         {
             const auto &k_bz = kfrac_band[ik];
@@ -3540,8 +3580,9 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                                       (1.0 - wg(ik, iocc) / 2 * n_spin * nk);
                         }
                         if (factor1 <= 1.e-8 && factor2 <= 1.e-8) continue;
-                        factor1 *= retained;
-                        factor2 *= retained;
+                        const double scaled_f1 = 2.0 * factor1 * retained;
+                        const double scaled_f2 = 2.0 * factor2 * retained;
+                        if (scaled_f1 <= 1.e-8 && scaled_f2 <= 1.e-8) continue;
 
                         const double egap =
                             eigenvalues[isp](ik, iunocc) - eigenvalues[isp](ik, iocc);
@@ -3557,12 +3598,12 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                             {
                                 const int wa = iomega * 3 + alpha;
                                 auto *X_wa = X_all.data() + as_size(wa) * n_ss;
-                                if (factor2 > 1.e-8)
+                                if (scaled_f2 > 1.e-8)
                                     X_wa[as_size(iocc) * n_states + iunocc] +=
-                                        (2.0 * factor2 * inv_denom) * v_uo[alpha];
-                                if (factor1 > 1.e-8)
+                                        (scaled_f2 * inv_denom) * v_uo[alpha];
+                                if (scaled_f1 > 1.e-8)
                                     X_wa[as_size(iunocc) * n_states + iocc] +=
-                                        (2.0 * factor1 * inv_denom) * std::conj(v_uo[alpha]);
+                                        (scaled_f1 * inv_denom) * std::conj(v_uo[alpha]);
                             }
                         }
                     }
@@ -3571,14 +3612,6 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
                 for (int is1 = 0; is1 != n_spinor; ++is1)
                 {
                     const ComplexMatrix *wfc = meanfield_df.find_wfc(isp, is1, ik);
-                    const int bad_wfc_local =
-                        (wfc == nullptr || wfc->nr != n_states || wfc->nc != n_basis) ? 1 : 0;
-                    int bad_wfc = 0;
-                    MPI_Allreduce(&bad_wfc_local, &bad_wfc, 1, MPI_INT, MPI_MAX, comm_h.comm);
-                    if (bad_wfc)
-                        throw LIBRPA_RUNTIME_ERROR(
-                            "full-BZ fast head/wing rotation requires every rank to own every "
-                            "wave function");
                     const std::complex<double> *W_ptr = wfc->c;
                     if (gpu_wing)
                     {
@@ -3837,15 +3870,12 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
     }
 
     profiler.start("Comm_wing");
-    MPI_Allreduce(MPI_IN_PLACE, local_wing_mu.data(), static_cast<int>(local_wing_mu.size()),
-                  MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+    allreduce_sum_complex_chunked(local_wing_mu, comm_h.comm);
     if (fd_reference.enabled)
         MPI_Allreduce(MPI_IN_PLACE, local_static_intraband_wing_mu.data(), n_abf,
                       MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
     if (static_body_audit)
-        MPI_Allreduce(MPI_IN_PLACE, static_body_vertices.data(),
-                      static_cast<int>(static_body_vertices.size()), MPI_CXX_DOUBLE_COMPLEX,
-                      MPI_SUM, comm_h.comm);
+        allreduce_sum_complex_chunked(static_body_vertices, comm_h.comm);
     profiler.stop("Comm_wing");
 
     if (static_body_audit)
@@ -3964,7 +3994,9 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
             "IBZ-only head/wing reconstruction requires undistributed AO/band WFC blocks");
 
     const auto &fd_reference = meanfield_df.get_fermi_dirac_reference();
-    if (!use_kblacs && !debug && !fd_reference.enabled)
+    const bool allow_fast_symmetric =
+        !use_kblacs && !debug && wing_fast_path_enabled_by_env(comm_h);
+    if (allow_fast_symmetric)
     {
         // Fast exact contraction path for undistributed (!use_kblacs) symmetric wing:
         // Avoids O(N_kbz * N_abf) ScaLAPACK pgemr2d/pgemm calls on small matrices by
@@ -3974,10 +4006,22 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
         const auto wfc_layouts = atomic_basis_wfc_.build_species_basis_layouts(ctx.atom_to_type);
         const int n_omega = static_cast<int>(this->omega.size());
         const int n_wa = n_omega * 3;
+        const int n_wa_total = n_wa + (fd_reference.enabled ? 1 : 0);
         const bool use_soc_wing = n_spinor > 1;
         const auto &eigenvalues = this->meanfield_df.get_eigenvals();
         const auto &wfc_part_range = atomic_basis_wfc_.get_part_range();
         const auto &abf_part_range = atomic_basis_abf_.get_part_range();
+        const double full_bz_kpoint_weight = 1.0 / static_cast<double>(n_kpoints_bz);
+
+        if (fd_reference.enabled)
+        {
+            for (int iomega = 0; iomega != n_omega; ++iomega)
+            {
+                if (!std::isfinite(this->omega[iomega]) || this->omega[iomega] < 0.0)
+                    throw std::invalid_argument(
+                        "dynamic intraband wing requires finite nonnegative frequencies");
+            }
+        }
 
         struct LocalCsBlock
         {
@@ -4017,19 +4061,26 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
         for (std::size_t ib = 0; ib != local_blocks.size(); ++ib)
         {
             const auto &blk = local_blocks[ib];
-            B_blocks[ib].assign(as_size(blk.n_I) * as_size(blk.n_J) * as_size(n_wa),
+            B_blocks[ib].assign(as_size(blk.n_I) * as_size(blk.n_J) * as_size(n_wa_total),
                                 std::complex<double>{0.0, 0.0});
         }
 
-        std::vector<std::complex<double>> X_all(as_size(n_wa) * as_size(n_states) * as_size(n_states));
-        std::vector<std::complex<double>> M_plus(as_size(n_wa) * as_size(n_basis) * as_size(n_basis));
-        auto gpu_wing = WingDeviceContraction::create(wing_blacs_h, n_states, n_basis, n_wa);
+        std::vector<std::complex<double>> X_all(as_size(n_wa_total) * as_size(n_states) * as_size(n_states));
+        std::vector<std::complex<double>> M_plus(as_size(n_wa_total) * as_size(n_basis) * as_size(n_basis));
+        auto gpu_wing = WingDeviceContraction::create(wing_blacs_h, n_states, n_basis, n_wa_total);
 
         for (const int ik_ibz : kpoints_local)
         {
             const auto &k_ibz = kfrac_band[ik_ibz];
             const auto &star = librpa_int::find_symmetry_kstar_for_ibz_kpoint(ctx, k_ibz);
             if (star.members.empty()) throw std::runtime_error("cal_wing_symmetric: empty k-star");
+            if (fd_reference.enabled && !use_soc &&
+                pbc_.weight_k.size() != static_cast<std::size_t>(n_kpoints_ibz))
+                throw std::runtime_error("cal_wing_symmetric: missing IBZ k-point weights");
+            const double ibz_kpoint_weight =
+                (fd_reference.enabled && !use_soc)
+                    ? pbc_.weight_k[static_cast<std::size_t>(ik_ibz)]
+                    : (1.0 / static_cast<double>(n_kpoints_ibz));
 
             std::vector<std::vector<ComplexMatrix>> source_wfc(n_spin);
             if (!use_direct_inputs)
@@ -4137,6 +4188,52 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
                     std::fill(X_all.begin(), X_all.end(), std::complex<double>{0.0, 0.0});
                     const auto &wg = this->meanfield_df.get_weight()[isp];
                     const auto &velocity = velocity_bz[isp];
+                    const auto degenerate_groups =
+                        fd_reference.enabled
+                            ? HeadwingDegenerateGroups(eigenvalues[isp], ik_ibz, n_states)
+                            : HeadwingDegenerateGroups{};
+
+                    if (fd_reference.enabled)
+                    {
+                        auto *X_static = X_all.data() + as_size(n_wa) * n_ss;
+                        const std::complex<double> imaginary_unit{0.0, 1.0};
+                        for (int iband = 0; iband != n_states; ++iband)
+                        {
+                            const double minus_fd_derivative =
+                                -fermi_dirac_derivative(degenerate_groups.mean_energy(iband) -
+                                                            fd_reference.chemical_potential_ha,
+                                                        fd_reference.kbt_ha);
+                            if (!std::isfinite(minus_fd_derivative) || minus_fd_derivative < 0.0)
+                                throw std::invalid_argument(
+                                    "dynamic intraband wing requires a finite nonnegative -df/de");
+                            if (minus_fd_derivative == 0.0) continue;
+                            for (int jband = 0; jband != n_states; ++jband)
+                            {
+                                if (!degenerate_groups.same(iband, jband)) continue;
+                                if (iband == jband)
+                                    X_static[as_size(iband) * n_states + jband] -=
+                                        full_bz_kpoint_weight * minus_fd_derivative;
+                                const std::array<std::complex<double>, 3> block_velocity{
+                                    velocity[0](jband, iband), velocity[1](jband, iband),
+                                    velocity[2](jband, iband)};
+                                for (int iomega = 0; iomega != n_omega; ++iomega)
+                                {
+                                    const double omega_ev = this->omega[iomega];
+                                    if (omega_ev == 0.0) continue;
+                                    const std::complex<double> coeff =
+                                        imaginary_unit * full_bz_kpoint_weight *
+                                        minus_fd_derivative / omega_ev;
+                                    for (int alpha = 0; alpha != 3; ++alpha)
+                                    {
+                                        const int wa = iomega * 3 + alpha;
+                                        auto *X_wa = X_all.data() + as_size(wa) * n_ss;
+                                        X_wa[as_size(iband) * n_states + jband] +=
+                                            coeff * block_velocity[alpha];
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     const double wg_member_scale =
                         (use_soc_wing || !ibz_occupations_star_weighted)
@@ -4144,13 +4241,28 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
                             : 1.0 / static_cast<double>(star.members.size());
                     for (int iocc = 0; iocc != n_states; ++iocc)
                     {
-                        const double wg_occ = wg(ik_ibz, iocc) * wg_member_scale;
+                        const double wg_occ =
+                            fd_reference.enabled
+                                ? full_bz_occupation_weight(wg(ik_ibz, iocc),
+                                                            ibz_kpoint_weight, n_kpoints_bz)
+                                : wg(ik_ibz, iocc) * wg_member_scale;
                         for (int iunocc = iocc + 1; iunocc != n_states; ++iunocc)
                         {
-                            const double wg_unocc = wg(ik_ibz, iunocc) * wg_member_scale;
+                            if (fd_reference.enabled && degenerate_groups.same(iocc, iunocc))
+                                continue;
+                            const double wg_unocc =
+                                fd_reference.enabled
+                                    ? full_bz_occupation_weight(wg(ik_ibz, iunocc),
+                                                                ibz_kpoint_weight, n_kpoints_bz)
+                                    : wg(ik_ibz, iunocc) * wg_member_scale;
                             double factor1 = 0.0;
                             double factor2 = 0.0;
-                            if (use_soc_wing)
+                            if (fd_reference.enabled)
+                            {
+                                factor1 = headwing_transition_weight(wg_occ, wg_unocc, n_spin,
+                                                                     use_soc_wing);
+                            }
+                            else if (use_soc_wing)
                             {
                                 factor1 = wg_occ * (1.0 - wg_unocc * n_kpoints_bz);
                                 factor2 = wg_unocc * (1.0 - wg_occ * n_kpoints_bz);
@@ -4163,6 +4275,8 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
                                           (1.0 - wg_occ / 2 * n_spin * n_kpoints_bz);
                             }
                             if (factor1 <= 1.e-8 && factor2 <= 1.e-8) continue;
+                            const double scaled_f1 = 2.0 * factor1;
+                            const double scaled_f2 = 2.0 * factor2;
 
                             const double egap =
                                 eigenvalues[isp](ik_ibz, iunocc) - eigenvalues[isp](ik_ibz, iocc);
@@ -4178,12 +4292,12 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
                                 {
                                     const int wa = iomega * 3 + alpha;
                                     auto *X_wa = X_all.data() + as_size(wa) * n_ss;
-                                    if (factor2 > 1.e-8)
+                                    if (scaled_f2 > 1.e-8)
                                         X_wa[as_size(iocc) * n_states + iunocc] +=
-                                            (2.0 * factor2 * inv_denom) * v_uo[alpha];
-                                    if (factor1 > 1.e-8)
+                                            (scaled_f2 * inv_denom) * v_uo[alpha];
+                                    if (scaled_f1 > 1.e-8)
                                         X_wa[as_size(iunocc) * n_states + iocc] +=
-                                            (2.0 * factor1 * inv_denom) * std::conj(v_uo[alpha]);
+                                            (scaled_f1 * inv_denom) * std::conj(v_uo[alpha]);
                                 }
                             }
                         }
@@ -4196,12 +4310,12 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
                         if (gpu_wing)
                         {
                             const bool accumulate = !(isp == 0 && is1 == 0);
-                            gpu_wing->run(W_ptr, X_all.data(), M_plus.data(), n_wa, accumulate);
+                            gpu_wing->run(W_ptr, X_all.data(), M_plus.data(), n_wa_total, accumulate);
                         }
                         else
                         {
 #pragma omp parallel for schedule(static)
-                            for (int wa = 0; wa < n_wa; ++wa)
+                            for (int wa = 0; wa < n_wa_total; ++wa)
                             {
                                 std::vector<std::complex<double>> T(
                                     as_size(n_states) * as_size(n_basis), {0.0, 0.0});
@@ -4231,7 +4345,7 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
                     const double ang = (k_bz * blk.R) * TWO_PI;
                     const std::complex<double> phase_p{std::cos(ang), std::sin(ang)};
                     const std::complex<double> phase_m{phase_p.real(), -phase_p.imag()};
-                    for (int wa = 0; wa != n_wa; ++wa)
+                    for (int wa = 0; wa != n_wa_total; ++wa)
                     {
                         const auto *M_wa = M_plus.data() + as_size(wa) * n_bb;
                         for (int i_ab = 0; i_ab != blk.n_I; ++i_ab)
@@ -4242,7 +4356,7 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
                                 const int j_gl = blk.off_J + j_ab;
                                 const auto mp = M_wa[as_size(i_gl) * n_basis + j_gl];
                                 const auto mm = M_wa[as_size(j_gl) * n_basis + i_gl];
-                                B[(as_size(i_ab) * blk.n_J + j_ab) * n_wa + wa] +=
+                                B[(as_size(i_ab) * blk.n_J + j_ab) * n_wa_total + wa] +=
                                     phase_p * mp + phase_m * mm;
                             }
                         }
@@ -4255,13 +4369,33 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
         {
             const auto &blk = local_blocks[ib];
             const int n_ij = blk.n_I * blk.n_J;
-            if (blk.n_mu == 0 || n_ij == 0 || n_wa == 0) continue;
+            if (blk.n_mu == 0 || n_ij == 0 || n_wa_total == 0) continue;
             const double *C_ptr = blk.tensor->ptr();
             const double *B_ptr = reinterpret_cast<const double *>(B_blocks[ib].data());
-            double *W_ptr = reinterpret_cast<double *>(
-                local_wing_mu.data() + as_size(blk.off_mu) * as_size(n_wa));
-            LapackConnector::gemm('N', 'N', blk.n_mu, 2 * n_wa, n_ij, 1.0,
-                                  C_ptr, n_ij, B_ptr, 2 * n_wa, 1.0, W_ptr, 2 * n_wa);
+            if (!fd_reference.enabled)
+            {
+                double *W_ptr = reinterpret_cast<double *>(
+                    local_wing_mu.data() + as_size(blk.off_mu) * as_size(n_wa));
+                LapackConnector::gemm('N', 'N', blk.n_mu, 2 * n_wa, n_ij, 1.0,
+                                      C_ptr, n_ij, B_ptr, 2 * n_wa, 1.0, W_ptr, 2 * n_wa);
+            }
+            else
+            {
+                std::vector<std::complex<double>> W_blk(
+                    as_size(blk.n_mu) * as_size(n_wa_total), std::complex<double>{0.0, 0.0});
+                double *W_blk_ptr = reinterpret_cast<double *>(W_blk.data());
+                LapackConnector::gemm('N', 'N', blk.n_mu, 2 * n_wa_total, n_ij, 1.0,
+                                      C_ptr, n_ij, B_ptr, 2 * n_wa_total, 0.0,
+                                      W_blk_ptr, 2 * n_wa_total);
+                for (int m = 0; m != blk.n_mu; ++m)
+                {
+                    const int mu = blk.off_mu + m;
+                    const auto *src = W_blk.data() + as_size(m) * as_size(n_wa_total);
+                    auto *dst = local_wing_mu.data() + as_size(mu) * as_size(n_wa);
+                    for (int wa = 0; wa != n_wa; ++wa) dst[wa] += src[wa];
+                    local_static_intraband_wing_mu[as_size(mu)] += src[n_wa];
+                }
+            }
         }
     }
     else
@@ -4544,8 +4678,7 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
     }
 
     profiler.start("Comm_wing");
-    MPI_Allreduce(MPI_IN_PLACE, local_wing_mu.data(), static_cast<int>(local_wing_mu.size()),
-                  MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
+    allreduce_sum_complex_chunked(local_wing_mu, comm_h.comm);
     if (fd_reference.enabled)
         MPI_Allreduce(MPI_IN_PLACE, local_static_intraband_wing_mu.data(), n_abf,
                       MPI_CXX_DOUBLE_COMPLEX, MPI_SUM, comm_h.comm);
