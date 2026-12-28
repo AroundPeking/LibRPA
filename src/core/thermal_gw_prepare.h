@@ -20,5 +20,5 @@ ThermalWcQMap prepare_thermal_wc(
     const ThermalGWTransform &transform, const ArrayDesc &input_desc, const ArrayDesc &output_desc,
     const std::map<Vector3_Order<double>, ComplexMatrix> *sinvS = nullptr,
     const SymmetryQPointView *qpoints = nullptr, const SymmetryContext *symmetry = nullptr,
-    const AtomicBasis *full_basis = nullptr);
+    const AtomicBasis *full_basis = nullptr, bool *positive_hermitian_out = nullptr);
 }  // namespace librpa_int

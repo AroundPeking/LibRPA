@@ -169,6 +169,12 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> thermal_Wc_freq_q_to_tau_R(
 using ThermalWcTimeConsumer =
     std::function<void(std::size_t, double, std::map<Vector3_Order<int>, Matz> &&)>;
 
+//! Grouped streaming consumer receiving all time indices that share an identical Wc(R, tau)
+//! slice (for example symmetric pairs tau and beta - tau when Wc is even in Matsubara frequency),
+//! together with a collective flag indicating whether every emitted slice is strictly real.
+using ThermalWcGroupedTimeConsumer =
+    std::function<void(const std::vector<std::size_t> &, bool, std::map<Vector3_Order<int>, Matz> &&)>;
+
 //! Convert q to R once per frequency, then emit and release one complete time slice at a time.
 //! Wc_freq_q is consumed to keep the resident numerical storage bounded by one frequency-space
 //! representation plus one time slice.
@@ -184,6 +190,16 @@ void thermal_Wc_freq_q_to_tau_R_stream(
     std::map<double, std::map<Vector3_Order<double>, Matz>> &Wc_freq_q,
     const PeriodicBoundaryData &pbc, const ThermalGWTransform &transform,
     const std::vector<Vector3_Order<int>> &rlist, const ThermalWcTimeConsumer &consume);
+
+//! Grouped streaming variant evaluated on an explicit real-space image list. When
+//! positive_even_only is true, Wc_freq_q supplies only non-negative frequencies for an
+//! already-verified Hermitian/even bosonic response Wc(q, -iw) == Wc(q, +iw).
+void thermal_Wc_freq_q_to_tau_R_stream_grouped(
+    const MpiCommHandler &comm_h,
+    std::map<double, std::map<Vector3_Order<double>, Matz>> &Wc_freq_q,
+    const PeriodicBoundaryData &pbc, const ThermalGWTransform &transform,
+    const std::vector<Vector3_Order<int>> &rlist, const ThermalWcGroupedTimeConsumer &consume,
+    bool positive_even_only = false);
 
 //! Fourier transform screened Coulomb in q-space to R-space, but still in frequency domain
 std::map<double, std::map<Vector3_Order<int>, Matz>> FT_Wc_freq_q(
