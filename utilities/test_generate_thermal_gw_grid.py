@@ -5,8 +5,12 @@ from pathlib import Path
 import tempfile
 import unittest
 
-import numpy as np
-from scipy.special import expit
+try:
+    import numpy as np
+    from scipy.special import expit
+    import sparse_ir  # noqa: F401 - required by the generator under test
+except ImportError:  # optional dependencies of the external grid generators
+    np = None
 
 
 def w_frequency(nu, a, b, residue):
@@ -31,6 +35,7 @@ def sigma_frequency(omega, beta, xi, a, b, residue):
                       + (nb + f) / (1j * omega - xi + b))
 
 
+@unittest.skipUnless(np, "numpy, scipy and sparse-ir are required for grid generators")
 class ThermalGWGridTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -161,6 +166,9 @@ class ThermalGWGridTest(unittest.TestCase):
             self.module.build_grid(8, 1, 2, 3, 1)
         with self.assertRaises(ValueError):
             self.module.build_grid(1e308, 1, 2, 3, 1e-10)
+        # Finite beta whose reciprocal overflows must be rejected before 1/beta is used.
+        with self.assertRaises(ValueError):
+            self.module.build_grid(2.0**-1024, 1, 2, 3, 1e-10)
 
 
 if __name__ == "__main__":

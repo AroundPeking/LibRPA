@@ -1,16 +1,23 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # NumPy is optional
+    np = None
+else:
+    from generate_thermal_tau_grid import generate_grid
 
-from generate_thermal_tau_grid import generate_grid
 
-
+@unittest.skipUnless(np, "numpy is required for grid generators")
 class ThermalGridExportTest(unittest.TestCase):
     def test_library_transforms_and_file_layout(self):
         for method in ("sparse-ir", "pydlr"):
             with self.subTest(method=method), tempfile.TemporaryDirectory() as directory:
+                if importlib.util.find_spec(method.replace("-", "_")) is None:
+                    self.skipTest(f"{method} is unavailable")
                 output = Path(directory) / "grid.dat"
                 report = generate_grid(output, method, 8.0, 2.0, 1e-8, 16)
                 tokens = output.read_text().split()
