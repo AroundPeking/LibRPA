@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../math/mesh_fft.h"
+#include "../math/spatial_fft.h"
 #include "atom.h"
 
 namespace librpa_int
@@ -13,10 +13,11 @@ inline std::vector<Vector3_Order<int>> batch_mean_field_cells(
 {
     constexpr std::size_t max_values = 64 * 1024 * 1024 / sizeof(std::complex<double>);
     if (ks.size() <= 1 || requests.size() != ks.size() || nao <= 0 ||
-        ks.size() > max_values / nao / nao || !MeshFFT::mesh_period(ks))
+        ks.size() > max_values / nao / nao || !SpatialFFT::mesh_period(ks))
         return {};
     std::vector<Vector3_Order<int>> cells;
-    for (const auto &request : requests) cells.push_back(request.first);
+    for (const std::pair<const Vector3_Order<int>, std::vector<atpair_t>> &request : requests)
+        cells.push_back(request.first);
     return cells;
 }
 }  // namespace librpa_int

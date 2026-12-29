@@ -5,6 +5,7 @@
 #ifndef MEANFIELD_H
 #define MEANFIELD_H
 
+#include <algorithm>
 #include <array>
 #include <complex>
 #include <vector>
@@ -57,6 +58,15 @@ TetrahedronUnfoldedGrid build_tetrahedron_unfolded_grid(
 //! Fold an unfolded lattice translation into the centered original BvK representative.
 Vector3_Order<int> fold_tetrahedron_unfolded_translation(
     const Vector3_Order<int>& translation, const Vector3_Order<int>& bvk_period);
+//! For G^0(tau) = -<T_tau c(tau) c^dagger(0)>, a state of occupation f
+//! contributes -w_k (1-f) for tau > 0 and w_k f for tau < 0.
+//! occ_weight is w_k f per spin. At tau = 0 we take the limit from below
+//! and return occ_weight so that the Green's function equals the density
+//! matrix, G^0(0) := G^0(0^-) = D.
+inline double gf_imagtime_weight(double tau, double occ_weight, double kpoint_weight)
+{
+    return tau > 0.0 ? -std::max(0.0, kpoint_weight - occ_weight) : occ_weight;
+}
 
 //! Object of the meanfield input
 /*!
@@ -176,8 +186,10 @@ public:
     ComplexMatrix get_dmat_cplx(int ispin, int ispinor_bra, int ispinor_ket, int ikpt) const;
 
     // Density matrix and green's function calculation, serial version
-    //! Positive spectral amplitude including the k-point weight but not the
-    //! negative-time Green-function branch sign.
+    //! Signed imaginary-time Green-function band weight, including the k-point
+    //! weight and the time-ordered branch sign of gf_imagtime_weight. Covers
+    //! both zero-temperature occupations and a finite-temperature Fermi-Dirac
+    //! reference. Callers must not apply an additional tau branch sign.
     double green_spectral_amplitude(int ispin, int ikpt, int iband,
                                     double tau, double kpoint_weight) const;
     ComplexMatrix get_dmat_cplx_R(int ispin, int ispinor_bra, int ispinor_ket,

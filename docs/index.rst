@@ -78,11 +78,30 @@ LibRPA is :doc:`licensed <develop/licensing>` under LGPL-3.0.
 .. toctree::
    :hidden:
    :maxdepth: 1
+   :caption: Theory
+
+   theory/nao
+   theory/ri
+   Exact exchange <theory/exx>
+   Response function <theory/chi0>
+   theory/rpa
+   Screened interaction <theory/screened_interaction>
+   theory/gw
+   theory/analytic_continuation
+   theory/qsgw/staticization
+   theory/symmetry
+   theory/notation
+   theory/references
+
+.. toctree::
+   :hidden:
+   :maxdepth: 1
    :caption: Developer Zone
 
    develop/documentation
    develop/design
    develop/develop_tips
+   develop/ci
    develop/developer_options
    develop/dataset_format
    develop/known_issues

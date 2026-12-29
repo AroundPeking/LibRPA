@@ -55,12 +55,11 @@ void test_BCC_He_gamma_minimal_basis_aims()
     assert(fequal(dmat_gamma(0, 4), {-1.549199411968699e-01, 0}, thres));
     assert(fequal(dmat_gamma(4, 4), { 0.962374022009208e+00, 0}, thres));
 
-    // test Green's function G(i \tau). approaches to (minus) density matrix for \tau -> 0^-
+    // G(0^-) is the one-particle density matrix.
     const auto gf_gamma = mf.get_gf_cplx_imagtime(0, 0, 0, 0, -1e-12);
-    assert(fequal(gf_gamma(0, 0), {-0.962374022009208e-00, 0}, thres));
-    assert(fequal(gf_gamma(4, 0), { 1.549199411968699e-01, 0}, thres));
-    assert(fequal(gf_gamma(0, 4), { 1.549199411968699e-01, 0}, thres));
-    assert(fequal(gf_gamma(4, 4), {-0.962374022009208e+00, 0}, thres));
+    for (int i = 0; i < 8; ++i)
+        for (int j = 0; j < 8; ++j)
+            assert(fequal(gf_gamma(i, j), dmat_gamma(i, j), thres));
 }
 
 void test_finite_temperature_green_function_uses_stable_combined_factors()
@@ -80,14 +79,17 @@ void test_finite_temperature_green_function_uses_stable_combined_factors()
     occupied.set_fermi_dirac_reference(
         make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.0e-12));
 
+    // Upstream #131 fixes the time-ordered convention G^0(tau) = -<T c(tau) c^dagger(0)>,
+    // so a positive-time hole amplitude is negative and a negative-time particle
+    // amplitude is positive. The magnitudes are still exp(-500).
     const auto gf_positive = occupied.get_gf_cplx_imagtime(0, 0, 0, 0, 0.5 * beta);
-    if (std::abs(gf_positive(0, 0) - expected) > expected * 1.0e-12)
+    if (std::abs(gf_positive(0, 0) + expected) > expected * 1.0e-12)
         throw std::runtime_error("finite-temperature positive-time Green function is unstable");
     const std::vector<Vector3_Order<double>> kfrac_list{{0.0, 0.0, 0.0}};
     const std::vector<Vector3_Order<int>> Rs{{0, 0, 0}};
     const auto gf_positive_R = occupied.get_gf_cplx_imagtimes_Rs(
         0, 0, 0, kfrac_list, {0.5 * beta}, Rs);
-    if (std::abs(gf_positive_R.at(0.5 * beta).at(Rs.front())(0, 0) - expected)
+    if (std::abs(gf_positive_R.at(0.5 * beta).at(Rs.front())(0, 0) + expected)
         > expected * 1.0e-12)
         throw std::runtime_error("finite-temperature real-space Green function is unstable");
 
@@ -101,11 +103,11 @@ void test_finite_temperature_green_function_uses_stable_combined_factors()
         make_fermi_dirac_reference(kbt, 0.0, 2.0, 1.0e-12));
 
     const auto gf_negative = empty.get_gf_cplx_imagtime(0, 0, 0, 0, -0.5 * beta);
-    if (std::abs(gf_negative(0, 0) + expected) > expected * 1.0e-12)
+    if (std::abs(gf_negative(0, 0) - expected) > expected * 1.0e-12)
         throw std::runtime_error("finite-temperature negative-time Green function is unstable");
     const auto gf_negative_R = empty.get_gf_cplx_imagtimes_Rs(
         0, 0, 0, kfrac_list, {-0.5 * beta}, Rs);
-    if (std::abs(gf_negative_R.at(-0.5 * beta).at(Rs.front())(0, 0) + expected)
+    if (std::abs(gf_negative_R.at(-0.5 * beta).at(Rs.front())(0, 0) - expected)
         > expected * 1.0e-12)
         throw std::runtime_error("finite-temperature negative real-space Green function is unstable");
 }
@@ -712,6 +714,7 @@ void test_spinor_channel_layout_uses_outer_blocks_no_interleave()
         for (int ket = 0; ket != n_spinor; ++ket)
         {
             const auto block = mf.get_dmat_cplx(0, bra, ket, 0);
+            const auto gf = mf.get_gf_cplx_imagtime(0, bra, ket, 0, -1e-12);
             assert(block.nr == nao && block.nc == nao);
             for (int i = 0; i != nao; ++i)
                 for (int j = 0; j != nao; ++j)
@@ -724,6 +727,8 @@ void test_spinor_channel_layout_uses_outer_blocks_no_interleave()
                     if (!fequal(block(i, j), expected, thres))
                         throw std::runtime_error(
                             "spinor density block deviates from channel outer product");
+                    if (!fequal(gf(i, j), block(i, j), std::complex<double>(1e-9, 0.0)))
+                        throw std::runtime_error("spinor GF tau->0- limit mismatch");
                 }
         }
     }
@@ -737,14 +742,6 @@ void test_spinor_channel_layout_uses_outer_blocks_no_interleave()
             if (std::abs(d01(i, j)) > max_abs) max_abs = std::abs(d01(i, j));
     if (max_abs < 1e-3)
         throw std::runtime_error("spinor off-diagonal density block unexpectedly zero");
-
-    // G(tau -> 0^-) approaches minus the density block, per channel
-    const auto gf00 = mf.get_gf_cplx_imagtime(0, 0, 0, 0, -1e-12);
-    const auto d00 = mf.get_dmat_cplx(0, 0, 0, 0);
-    for (int i = 0; i != nao; ++i)
-        for (int j = 0; j != nao; ++j)
-            if (!fequal(gf00(i, j), -d00(i, j), std::complex<double>(1e-9, 0.0)))
-                throw std::runtime_error("spinor GF tau->0- limit mismatch");
 }
 
 //! Build a one-operation identity spatial pool entry (s-orbital identity RSH).
@@ -780,7 +777,7 @@ static void assert_complex_matrix_near(const librpa_int::ComplexMatrix &got,
         throw std::runtime_error(std::string(label) + ": matrix shape mismatch");
     for (int i = 0; i != got.nr; ++i)
         for (int j = 0; j != got.nc; ++j)
-            if (std::abs(got(i, j) - expected(i, j)) > tol)
+            if (!(std::abs(got(i, j) - expected(i, j)) < tol))
                 throw std::runtime_error(std::string(label) + ": element mismatch");
 }
 
@@ -1209,6 +1206,88 @@ void test_spinor_kstar_gf_restore_zero_fills_missing_channels()
     }
 }
 
+void test_shifted_mean_field_mesh()
+{
+    using namespace librpa_int;
+    const std::vector<Vector3_Order<double>> ks{{.5,0,0}, {1./6,0,0}, {-1./6,0,0}};
+    const std::vector<Vector3_Order<int>> rs{{1,0,0}, {-1,0,0}, {0,0,0}};
+    const std::vector<bool> mask{true, false};
+    MeanField mf(1, 3, 2, 2);
+    mf.get_efermi() = 0.;
+    for (int ik = 0; ik < 3; ++ik)
+    {
+        ComplexMatrix &w = mf.get_eigenvectors()[0][0][ik];
+        w.create(2, 2);
+        for (int i = 0; i < 2; ++i)
+        {
+            mf.get_weight()[0](ik, i) = .2 + .05 * ik;
+            mf.get_eigenvals()[0](ik, i) = i - .5;
+            w(i, 0) = {1., .2 * ik};
+            w(i, 1) = {.1 * i, .5};
+        }
+    }
+    std::map<Vector3_Order<int>, ComplexMatrix> dm;
+    require_fft_path("meanfield_transform_fft", [&] {
+        dm = mf.get_dmat_cplx_Rs(0, 0, 0, ks, rs);
+    });
+    std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>> gf;
+    require_fft_path("meanfield_transform_fft", [&] {
+        gf = mf.get_gf_cplx_imagtimes_Rs(0, 0, 0, ks, {-.7, .3}, rs, mask);
+    });
+    for (const Vector3_Order<int> &r : rs)
+    {
+        const ComplexMatrix ref = mf.get_dmat_cplx_R(0, 0, 0, ks, r);
+        assert_complex_matrix_near(dm.at(r), ref, 1.e-12, "shifted mean-field density");
+        for (const double tau : {-.7, .3})
+        {
+            ComplexMatrix expected(2, 2);
+            for (int ik = 0; ik < 3; ++ik)
+                expected += std::polar(1., -2. * std::acos(-1.) * ks[ik].x * r.x)
+                          * mf.get_gf_cplx_imagtime(0, 0, 0, ik, tau, mask);
+            assert_complex_matrix_near(gf.at(tau).at(r), expected, 1.e-12,
+                                       "shifted mean-field Green function");
+        }
+    }
+    const std::vector<Vector3_Order<int>> partial_rs{rs.front()};
+    std::map<Vector3_Order<int>, ComplexMatrix> dm_direct;
+    require_fft_path("meanfield_transform_fft", [&] {
+        dm_direct = mf.get_dmat_cplx_Rs(0, 0, 0, ks, partial_rs);
+    }, false);
+    assert_complex_matrix_near(dm_direct.at(rs.front()), dm.at(rs.front()), 1.e-12,
+                               "direct mean-field density");
+    std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>> gf_direct;
+    require_fft_path("meanfield_transform_fft", [&] {
+        gf_direct = mf.get_gf_cplx_imagtimes_Rs(0, 0, 0, ks, {-.7, .3}, partial_rs, mask);
+    }, false);
+    for (const double tau : {-.7, .3})
+        assert_complex_matrix_near(gf_direct.at(tau).at(rs.front()), gf.at(tau).at(rs.front()),
+                                   1.e-12, "direct mean-field Green function");
+}
+
+void test_mean_field_phase_cancellation()
+{
+    using namespace librpa_int;
+    constexpr double d = 0x1p-40;
+    constexpr int x = 1 << 20;
+    const std::vector<Vector3_Order<double>> ks{{-d, d, 0}, {.5 - d, d, 0}};
+    const std::vector<Vector3_Order<int>> rs{{0, 0, 0}, {x, x, 0}};
+    MeanField mf(1, 2, 1, 1);
+    for (int ik = 0; ik < 2; ++ik)
+    {
+        ComplexMatrix &w = mf.get_eigenvectors()[0][0][ik];
+        w.create(1, 1);
+        w(0, 0) = 1.;
+        // The per-spin density blocks are (1, 0). Only k = (-d, d, 0) contributes.
+        mf.get_weight()[0](ik, 0) = ik == 0 ? 2. : 0.;
+    }
+    require_fft_path("meanfield_transform_fft", [&] {
+        const std::map<Vector3_Order<int>, ComplexMatrix> dm =
+            mf.get_dmat_cplx_Rs(0, 0, 0, ks, rs);
+        for (const Vector3_Order<int> &r : rs)
+            assert(std::abs(dm.at(r)(0, 0) - 1.) < 1.e-12);
+    });
+}
+
 void test_gf_band_mask()
 {
     using namespace librpa_int;
@@ -1230,14 +1309,14 @@ void test_gf_band_mask()
                                                   {false, true, true},
                                                   {false, true, false},
                                                   {false, false, false}})
-        for (double tau : {-0.5, 0.5})
+        for (double tau : {-0.5, 0.0, 0.5})
         {
             const auto single = mf.get_gf_cplx_imagtime(0, 0, 0, 0, tau, mask);
             const auto summed = mf.get_gf_cplx_imagtimes_Rs(0, 0, 0, ks, {tau}, Rs, mask);
             for (int ib = 0; ib < 3; ++ib)
             {
                 const double expected = !mask.empty() && !mask[ib] ? 0.0
-                    : (tau > 0 ? 0.75 : -0.25) * std::exp(std::min(0.0, -tau * (ib - 1.0)));
+                    : (tau > 0 ? -0.75 : 0.25) * std::exp(std::min(0.0, -tau * (ib - 1.0)));
                 assert(std::abs(single(ib, ib) - expected) < 1e-12);
                 assert(std::abs(summed.at(tau).at(Rs.front())(ib, ib) - expected) < 1e-12);
             }
@@ -1651,6 +1730,8 @@ void test_spinor_kstar_dmat_restore_unitary_matches_scalar_with_gauge()
 int main(int argc, char *argv[])
 {
     test_BCC_He_gamma_minimal_basis_aims();
+    test_shifted_mean_field_mesh();
+    test_mean_field_phase_cancellation();
     test_gf_band_mask();
     test_finite_temperature_green_function_uses_stable_combined_factors();
     test_tetrahedron_fourier_weights_are_normalized();

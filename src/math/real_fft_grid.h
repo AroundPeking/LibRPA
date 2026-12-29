@@ -10,7 +10,7 @@
 
 #include "../utils/constants.h"
 #ifdef LIBRPA_USE_FFTW
-#include "spatial_fft.h"
+#include "fftw_spatial_fft.h"
 #endif
 #include "matrix3.h"
 #include "vector3_order.h"
@@ -32,7 +32,7 @@ class RealFFTGrid
         int q, minus_q;
     };
 #ifdef LIBRPA_USE_FFTW
-    std::unique_ptr<SpatialFFT> plan;
+    std::unique_ptr<FFTWSpatialFFT> plan;
 #endif
     Cell dims;
     std::vector<Butterfly> steps;
@@ -77,7 +77,7 @@ public:
         }
 
 #ifdef LIBRPA_USE_FFTW
-        plan = std::make_unique<SpatialFFT>(SpatialFFT::Kind::real_r_to_q, dims, lat, qs);
+        plan = std::make_unique<FFTWSpatialFFT>(FFTWSpatialFFT::Kind::real_r_to_q, dims, lat, qs);
         if (plan->available()) return;
 #endif
         for (int n : dims) if (n & (n - 1)) return;
@@ -143,7 +143,7 @@ public:
 #ifdef LIBRPA_USE_FFTW
         if (uses_fftw())
         {
-            std::vector<SpatialFFT::RealPlanes> dst;
+            std::vector<FFTWSpatialFFT::RealPlanes> dst;
             dst.reserve(n);
             for (auto [i, j] : modes)
                 dst.push_back({i <= j ? planes[i] : nullptr, i < j ? planes[j] : nullptr});

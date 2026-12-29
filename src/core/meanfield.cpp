@@ -1,4 +1,4 @@
-#include "../math/mesh_fft.h"
+#include "../math/spatial_fft.h"
 #include "meanfield.h"
 
 #include <algorithm>
@@ -15,6 +15,7 @@
 #include "pbc.h"
 #include "../utils/constants.h"
 #include "../utils/error.h"
+#include "../utils/profiler.h"
 #include "../math/lapack_connector.h"
 
 namespace librpa_int {
@@ -602,13 +603,15 @@ static ComplexMatrix build_gf_cplx_imagtime_with_prefactor(
     const int ikpt,
     const double tau,
     const std::vector<double>& prefactors,
-    const std::vector<bool> &band_mask)
+    const std::vector<bool> &band_mask,
+    const double kpoint_weight)
 {
     if (!band_mask.empty() && band_mask.size() != static_cast<std::size_t>(mf.get_n_bands()))
         throw LIBRPA_RUNTIME_ERROR("Green's-function band mask has inconsistent size");
 
     const int n_aos = mf.get_n_aos();
     const int n_bands = mf.get_n_bands();
+    const bool thermal = mf.get_fermi_dirac_reference().enabled;
     const auto wfc_bra = mf.find_wfc(ispin, ispinor_bra, ikpt);
     const auto wfc_ket = mf.find_wfc(ispin, ispinor_ket, ikpt);
     if (wfc_bra == nullptr)
@@ -621,8 +624,16 @@ static ComplexMatrix build_gf_cplx_imagtime_with_prefactor(
     {
         const double energy_scale = -tau * (mf.get_eigenvals()[ispin](ikpt, ib) - mf.get_efermi());
         const double bounded_scale = energy_scale > 0.0 ? 0.0 : energy_scale;
-        const double scale = !band_mask.empty() && !band_mask[ib] ? 0.0
-            : std::exp(bounded_scale) * prefactors[static_cast<std::size_t>(ib)];
+        double scale = 0.0;
+        if (band_mask.empty() || band_mask[ib])
+        {
+            // master_ghj: with a finite-temperature Fermi-Dirac reference the
+            // signed thermal amplitude already contains its own exponential,
+            // so the zero-temperature bounded_scale must not be applied twice.
+            scale = thermal
+                ? mf.green_spectral_amplitude(ispin, ikpt, ib, tau, kpoint_weight)
+                : std::exp(bounded_scale) * prefactors[static_cast<std::size_t>(ib)];
+        }
         LapackConnector::scal(n_aos, scale, scaled_wfc_conj.c + n_aos * ib, 1);
     }
     return transpose(*wfc_bra, false) * scaled_wfc_conj;
@@ -638,7 +649,8 @@ static ComplexMatrix build_gf_cplx_imagtime_with_prefactor_zero_fill(
     const int ikpt,
     const double tau,
     const std::vector<double>& prefactors,
-    const std::vector<bool>& band_mask)
+    const std::vector<bool>& band_mask,
+    const double kpoint_weight)
 {
     if (mf.find_wfc(ispin, ispinor_bra, ikpt) == nullptr
         || mf.find_wfc(ispin, ispinor_ket, ikpt) == nullptr)
@@ -648,7 +660,7 @@ static ComplexMatrix build_gf_cplx_imagtime_with_prefactor_zero_fill(
         return zero;
     }
     return build_gf_cplx_imagtime_with_prefactor(
-        mf, ispin, ispinor_bra, ispinor_ket, ikpt, tau, prefactors, band_mask);
+        mf, ispin, ispinor_bra, ispinor_ket, ikpt, tau, prefactors, band_mask, kpoint_weight);
 }
 
 void validate_kstar_band_cutoff_closure(
@@ -941,17 +953,27 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
         return gf_tau_R;
     }
 
+    const int n_bands = mf.get_n_bands();
+    const double scale_spin = 0.5 * mf.get_n_spins() * mf.get_n_spinor();
+
     for (const auto tau : imagtimes)
     {
-        const double tau_sign = tau > 0.0 ? 1.0 : -1.0;
         for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
         {
             const auto& entry = restore_entries[ientry];
             const auto& star = *entry.star;
 
-            const auto gf_ibz = build_gf_cplx_imagtime_with_kpoint_weight(
-                mf, ispin, ispinor_bra, ispinor_ket, entry.ik_mf, tau,
-                entry.kpoint_weight, band_mask);
+            std::vector<double> prefactors(static_cast<std::size_t>(n_bands), 0.0);
+            for (int ib = 0; ib != n_bands; ++ib)
+            {
+                const double occ_weight = mf.get_weight()[ispin](entry.ik_mf, ib) * scale_spin;
+                prefactors[static_cast<std::size_t>(ib)] =
+                    gf_imagtime_weight(tau, occ_weight, entry.kpoint_weight);
+            }
+
+            const auto gf_ibz = build_gf_cplx_imagtime_with_prefactor(
+                mf, ispin, ispinor_bra, ispinor_ket, entry.ik_mf, tau, prefactors, band_mask,
+                entry.kpoint_weight);
 
             for (std::size_t imember = 0; imember != star.members.size(); ++imember)
             {
@@ -969,7 +991,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs(
                     {
                         gf_tau_R[tau][R].create(mf.get_n_aos(), mf.get_n_aos());
                     }
-                    gf_tau_R[tau][R] += (entry.star_factor * tau_sign * kphase) * gf_member;
+                    gf_tau_R[tau][R] += (entry.star_factor * kphase) * gf_member;
                 }
             }
         }
@@ -1018,7 +1040,6 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
 
     for (const auto tau : imagtimes)
     {
-        const double tau_sign = tau > 0.0 ? 1.0 : -1.0;
         for (std::size_t ientry = 0; ientry != restore_entries.size(); ++ientry)
         {
             const auto& entry = restore_entries[ientry];
@@ -1029,20 +1050,20 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
             {
                 const double occ_weight = mf.get_weight()[ispin](entry.ik_mf, ib) * scale_spin;
                 prefactors[static_cast<std::size_t>(ib)] =
-                    tau > 0.0 ? std::max(0.0, entry.kpoint_weight - occ_weight) : occ_weight;
+                    gf_imagtime_weight(tau, occ_weight, entry.kpoint_weight);
             }
 
             // Four source blocks at the representative, zero-filled when a
             // (bra, ket) wfc channel is missing.
             const SpinorBlocks4<ComplexMatrix> gf_ibz{
                 build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 0, 0, entry.ik_mf, tau, prefactors, band_mask),
+                    mf, ispin, 0, 0, entry.ik_mf, tau, prefactors, band_mask, entry.kpoint_weight),
                 build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 0, 1, entry.ik_mf, tau, prefactors, band_mask),
+                    mf, ispin, 0, 1, entry.ik_mf, tau, prefactors, band_mask, entry.kpoint_weight),
                 build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 1, 0, entry.ik_mf, tau, prefactors, band_mask),
+                    mf, ispin, 1, 0, entry.ik_mf, tau, prefactors, band_mask, entry.kpoint_weight),
                 build_gf_cplx_imagtime_with_prefactor_zero_fill(
-                    mf, ispin, 1, 1, entry.ik_mf, tau, prefactors, band_mask),
+                    mf, ispin, 1, 1, entry.ik_mf, tau, prefactors, band_mask, entry.kpoint_weight),
             };
 
             for (std::size_t imember = 0; imember != star.members.size(); ++imember)
@@ -1080,7 +1101,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
                 {
                     const double angle = -(k_bz_target * R) * TWO_PI;
                     const auto kphase = std::complex<double>(std::cos(angle), std::sin(angle));
-                    const auto factor = entry.star_factor * tau_sign * kphase;
+                    const auto factor = entry.star_factor * kphase;
                     auto& gf_R = gf_tau_R[tau][R];
                     if (gf_R.b00.nr == 0)
                     {
@@ -1281,7 +1302,14 @@ double MeanField::green_spectral_amplitude(const int ispin,
     const double energy = eskb[ispin](ikpt, iband);
     if (fermi_dirac_reference.enabled)
     {
-        return kpoint_weight * thermal_green_amplitude(
+        // master_ghj finite-temperature Fermi-Dirac reference. thermal_green_amplitude
+        // returns the positive spectral amplitude (1-f) e^-xi*tau for tau > 0 and
+        // f e^-xi*tau for tau < 0. Upstream #131 fixes the time-ordered convention
+        // G^0(tau) = -<T_tau c(tau) c^dagger(0)>, i.e. a negative weight for
+        // positive times and a positive weight for negative times, exactly the
+        // branch sign of gf_imagtime_weight.
+        const double branch_sign = tau > 0.0 ? -1.0 : 1.0;
+        return branch_sign * kpoint_weight * thermal_green_amplitude(
             energy - fermi_dirac_reference.chemical_potential_ha,
             tau,
             fermi_dirac_reference.kbt_ha);
@@ -1289,11 +1317,8 @@ double MeanField::green_spectral_amplitude(const int ispin,
 
     const double scale_spin = 0.5 * n_spins * n_spinor;
     const double occupied_weight = wg[ispin](ikpt, iband) * scale_spin;
-    const double branch_weight = tau > 0.0
-        ? std::max(0.0, kpoint_weight - occupied_weight)
-        : occupied_weight;
     const double exponent = std::min(0.0, -tau * (energy - efermi));
-    return std::exp(exponent) * branch_weight;
+    return std::exp(exponent) * gf_imagtime_weight(tau, occupied_weight, kpoint_weight);
 }
 
 ComplexMatrix *MeanField::find_wfc(int ispin, int ispinor, int ikpt) noexcept
@@ -1512,24 +1537,28 @@ static std::map<Vector3_Order<int>, ComplexMatrix> transform_mean_field(
 {
     std::map<Vector3_Order<int>, ComplexMatrix> result;
     if (rs.empty()) return result;
-    for (const auto &r : rs) result.try_emplace(r);
+    for (const Vector3_Order<int> &r : rs) result.try_emplace(r);
     if (result.size() == ks.size() && ks.size() == static_cast<std::size_t>(nk) && nk > 1)
     {
-        if (const auto period = MeshFFT::mesh_period(ks))
+        if (const std::optional<std::array<int, 3>> period = SpatialFFT::mesh_period(ks))
         {
             std::vector<Vector3_Order<int>> cells;
-            std::vector<MeshFFT::QSource> src;
+            std::vector<SpatialFFT::QSource> src;
             std::vector<cplxdb *> dst;
             int ik = 0;
-            for (auto &[r, block] : result)
+            for (std::pair<const Vector3_Order<int>, ComplexMatrix> &entry : result)
             {
+                const Vector3_Order<int> &r = entry.first;
+                ComplexMatrix &block = entry.second;
                 block = build(ik++);
                 cells.push_back(r);
                 src.push_back({block.c, false});
                 dst.push_back(block.c);
             }
-            MeshFFT fft(MeshFFT::Kind::q_to_r, *period, Matrix3::IDENTITY, ks);
+            global::profiler.start("meanfield_transform_fft");
+            SpatialFFT fft(SpatialFFT::Kind::q_to_r, *period, Matrix3::IDENTITY, ks);
             fft.q_to_r(cells, src, dst, result.begin()->second.size, nk);
+            global::profiler.stop("meanfield_transform_fft");
             return result;
         }
     }
@@ -1537,9 +1566,11 @@ static std::map<Vector3_Order<int>, ComplexMatrix> transform_mean_field(
     // Stream k blocks for local R subsets and nonuniform sampling.
     for (int ik = 0; ik < nk; ++ik)
     {
-        const auto block = build(ik);
-        for (auto &[r, out] : result)
+        const ComplexMatrix block = build(ik);
+        for (std::pair<const Vector3_Order<int>, ComplexMatrix> &entry : result)
         {
+            const Vector3_Order<int> &r = entry.first;
+            ComplexMatrix &out = entry.second;
             if (!ik) out.create(block.nr, block.nc);
             out += std::polar(1., -TWO_PI * (ks[ik] * r)) * block;
         }
@@ -1566,14 +1597,16 @@ ComplexMatrix MeanField::get_gf_cplx_imagtime(int ispin, int ispinor_bra, int is
     assert(ispin < this->n_spins);
     assert(ikpt < this->n_kpoints);
 
+    // Upstream #131 puts the time-ordered branch sign in the band weight.
+    // green_spectral_amplitude applies the same gf_imagtime_weight branch and
+    // additionally supports the local finite-temperature Fermi-Dirac reference.
+    const double kpoint_weight = 1.0 / n_kpoints;
     std::vector<double> scale(static_cast<std::size_t>(n_states));
     for (int ib = 0; ib < n_states; ib++)
     {
         scale[ib] = !band_mask.empty() && !band_mask[ib]
             ? 0.0
-            : green_spectral_amplitude(
-                  ispin, ikpt, ib, tau, 1.0 / static_cast<double>(n_kpoints));
-        if (tau <= 0) scale[ib] *= -1.0;
+            : green_spectral_amplitude(ispin, ikpt, ib, tau, kpoint_weight);
     }
     const auto wfc_bra = find_wfc(ispin, ispinor_bra, ikpt);
     const auto wfc_ket = find_wfc(ispin, ispinor_ket, ikpt);
@@ -1643,7 +1676,7 @@ std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>> MeanField::get_gf_
                     double ang = -kfrac_list[ik] * R * TWO_PI;
                     phase = std::complex<double>(cos(ang), sin(ang));
                 }
-                phase *= (tau > 0 ? 1.0 : -1.0);
+                // The signed band weight already carries the tau branch sign.
                 if (gf_tau_R.count(tau) == 0 || gf_tau_R.at(tau).count(R) == 0)
                 {
                     gf_tau_R[tau][R].create(n_aos, n_aos);

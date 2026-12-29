@@ -38,9 +38,12 @@ endmacro()
 
 # add serial tests
 config_test(test_la_connector_single_rank 1)
+config_test(test_spatial_fft 1)
+config_test(test_bvk_projection 1)
+set_tests_properties(test_spatial_fft PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2;OMP_MAX_ACTIVE_LEVELS=1")
 if(LIBRPA_USE_FFTW)
-  config_test(test_spatial_fft 1)
-  set_tests_properties(test_spatial_fft PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2;OMP_MAX_ACTIVE_LEVELS=1")
+  config_test(test_fftw_spatial_fft 1)
+  set_tests_properties(test_fftw_spatial_fft PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2;OMP_MAX_ACTIVE_LEVELS=1")
 endif()
 config_test(test_wc_cholesky 4)
 add_test(NAME test_wc_cholesky_serial COMMAND $<TARGET_FILE:test_wc_cholesky>)
@@ -178,6 +181,7 @@ target_compile_options(test_sternheimer_rpa PRIVATE -UNDEBUG)
 target_compile_options(test_sternheimer_symmetry PRIVATE -UNDEBUG)
 # Numerical Coulomb collection and complete magnetic operators.
 add_test(NAME test_coulmat_mpi COMMAND mpirun -np 4 $<TARGET_FILE:test_coulmat>)
+set_tests_properties(test_coulmat_mpi PROPERTIES TIMEOUT 120)
 if(LIBRPA_USE_LIBRI)
   config_test(test_magnetic_gw_model 1)
   add_test(NAME test_magnetic_gw_model_mpi COMMAND mpirun -np 4 $<TARGET_FILE:test_magnetic_gw_model>)
@@ -272,8 +276,8 @@ if(LIBRPA_USE_LIBRI)
   set_tests_properties(test_strict_2d_gw_wc_kpara PROPERTIES PROCESSORS 4)
 endif()
 
-# The q-star Coulomb ownership receipt must be partitioned exactly once before
-# the additive LibRI communication. Use square BLACS groups: two ranks form
+# A replicated q-star Coulomb map is loaded locally. Distributed blocks enter the
+# additive LibRI communication once. Use square BLACS groups: two ranks form
 # two 1x1 groups, while four ranks exercise the production 2x2 BLACS layout.
 if(LIBRPA_USE_LIBRI)
   config_test(test_exx_coulomb_ownership 1)
@@ -281,6 +285,12 @@ if(LIBRPA_USE_LIBRI)
     target_compile_definitions(test_exx_coulomb_ownership PRIVATE LIBRPA_USE_LIBGDLA)
   endif()
   target_compile_options(test_exx_coulomb_ownership PRIVATE -UNDEBUG)
+  if(BUILD_SHARED_LIBS)
+    target_compile_definitions(test_exx_coulomb_ownership PRIVATE LIBRPA_TEST_SHARED_LIBS)
+  endif()
+  config_test(test_gw_shrink 4)
+  set_tests_properties(test_gw_shrink PROPERTIES LABELS "gw;libri" TIMEOUT 120
+    ENVIRONMENT "OMP_NUM_THREADS=1")
   config_test(test_sigc_matrix_output 1)
   target_compile_options(test_sigc_matrix_output PRIVATE -UNDEBUG)
   foreach(nproc 2 4)
@@ -299,17 +309,20 @@ if(LIBRPA_USE_LIBRI)
   # write into one directory in turn (four ranks, then two), so that the files of ranks 2
   # and 3 are leftovers; the restarts must use only the files of the last run. Another
   # pair writes with one rank and restarts with four, so that some ranks read no file.
+  # The one-rank restart deliberately reads <write-dir>_two_blocks, the
+  # sibling directory an older version of the projection fixture overwrote.
   set(_sigc_exe $<TARGET_FILE:test_sigc_matrix_output>)
+  set(_sigc_restart_dir sigc_xnp_r1_two_blocks)
   add_test(NAME test_sigc_xnp_write4
-    COMMAND mpirun -np 4 ${_sigc_exe} --write-dir sigc_xnp_shared --clean)
+    COMMAND mpirun -np 4 ${_sigc_exe} --write-dir ${_sigc_restart_dir} --clean)
   add_test(NAME test_sigc_xnp_write2_over4
-    COMMAND mpirun -np 2 ${_sigc_exe} --write-dir sigc_xnp_shared)
+    COMMAND mpirun -np 2 ${_sigc_exe} --write-dir ${_sigc_restart_dir})
   add_test(NAME test_sigc_xnp_restart1_from2
     COMMAND mpirun -np 1 ${_sigc_exe} --write-dir sigc_xnp_r1
-            --restart-dir sigc_xnp_shared --clean)
+            --restart-dir ${_sigc_restart_dir} --clean)
   add_test(NAME test_sigc_xnp_restart4_from2
     COMMAND mpirun -np 4 ${_sigc_exe} --write-dir sigc_xnp_r4a
-            --restart-dir sigc_xnp_shared --clean)
+            --restart-dir ${_sigc_restart_dir} --clean)
   add_test(NAME test_sigc_xnp_write1
     COMMAND mpirun -np 1 ${_sigc_exe} --write-dir sigc_xnp_one --clean)
   add_test(NAME test_sigc_xnp_restart4_from1
@@ -484,6 +497,9 @@ add_test(NAME test_conventional_chi0_mpi2 COMMAND mpirun -np 2 $<TARGET_FILE:tes
 add_test(NAME test_conventional_chi0_mpi4 COMMAND mpirun -np 4 $<TARGET_FILE:test_conventional_chi0>)
 set_tests_properties(test_conventional_chi0 test_conventional_chi0_mpi2 test_conventional_chi0_mpi4
   PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1" TIMEOUT 120)
+add_test(NAME test_conventional_chi0_omp2 COMMAND $<TARGET_FILE:test_conventional_chi0>)
+set_tests_properties(test_conventional_chi0_omp2
+  PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=2;OMP_MAX_ACTIVE_LEVELS=1;MKL_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1" TIMEOUT 120)
 
 if(LIBRPA_USE_LIBRI)
   config_test(test_libri_output_filter 1)

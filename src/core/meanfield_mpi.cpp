@@ -14,7 +14,7 @@
 #include "../io/stl_io_helper.h"
 #include "../math/lapack_connector.h"
 #include "../math/matrix_m.h"
-#include "../math/mesh_fft.h"
+#include "../math/spatial_fft.h"
 #include "../math/scalapack_connector.h"
 #include "../math/utils_matrix_m_mpi.h"
 #include "../utils/constants.h"
@@ -779,7 +779,7 @@ static std::optional<std::array<int, 3>> local_mesh(
         ks.size() != static_cast<std::size_t>(nk) ||
         std::set<Vector3_Order<int>>(rs.begin(), rs.end()).size() != rs.size())
         return std::nullopt;
-    return MeshFFT::mesh_period(ks);
+    return SpatialFFT::mesh_period(ks);
 }
 
 // The rank-local contribution to one owner's R blocks is a rectangular
@@ -804,20 +804,24 @@ static void project_k_slice(const std::vector<Vector3_Order<double>> &ks,
     const std::size_t pairs = static_cast<std::size_t>(nk) * nr;
     if (pairs >= 32 * ks.size())
     {
-        if (const auto period = MeshFFT::mesh_period(ks))
+        if (const std::optional<std::array<int, 3>> period = SpatialFFT::mesh_period(ks))
         {
             std::vector<Vector3_Order<double>> local;
             std::vector<Vector3_Order<int>> cells;
             for (int ik = 0; ik < nk; ++ik) local.push_back(coordinate(ik));
             for (int i = 0; i < nr; ++i)
                 cells.emplace_back(coordinates[3*i], coordinates[3*i+1], coordinates[3*i+2]);
-            MeshFFT fft(MeshFFT::Kind::q_to_r, *period, Matrix3::IDENTITY, local);
+            SpatialFFT fft(SpatialFFT::Kind::q_to_r, *period, Matrix3::IDENTITY, local);
             const double scale = sign * ks.size();
+            const std::string fft_timer = interleaved
+                ? "project_k_slice_fft_interleaved"
+                : "project_k_slice_fft_contiguous";
+            global::profiler.start(fft_timer);
             if (interleaved)
                 fft.q_to_r_interleaved(cells, kmat.ptr(), rmat.ptr(), elements, scale);
             else
             {
-                std::vector<MeshFFT::QSource> src;
+                std::vector<SpatialFFT::QSource> src;
                 std::vector<cplxdb *> dst;
                 for (std::size_t i = 0; i < local.size(); ++i)
                     src.push_back({kmat.ptr() + i * elements, false});
@@ -825,6 +829,7 @@ static void project_k_slice(const std::vector<Vector3_Order<double>> &ks,
                     dst.push_back(rmat.ptr() + i * elements);
                 fft.q_to_r(cells, src, dst, elements, scale);
             }
+            global::profiler.stop(fft_timer);
             return;
         }
     }
@@ -881,7 +886,8 @@ std::map<Vector3_Order<int>, ComplexMatrix> get_dmat_cplx_Rs_kpara(
 
     if (local_mesh(comm_h, kfrac_list, Rs, nk_local))
     {
-        auto result = mf.get_dmat_cplx_Rs(ispin, ispinor_bra, ispinor_ket, kfrac_list, Rs);
+        std::map<Vector3_Order<int>, ComplexMatrix> result =
+            mf.get_dmat_cplx_Rs(ispin, ispinor_bra, ispinor_ket, kfrac_list, Rs);
         global::profiler.stop(__FUNCTION__);
         return result;
     }
@@ -1053,17 +1059,17 @@ std::map<double, std::map<Vector3_Order<int>, ComplexMatrix>> get_gf_cplx_imagti
     return get_gf_cplx_imagtimes_Rs_kpara(ispin, 0, 0, mf, kfrac_list, imagtimes, Rs, comm_h, band_mask);
 }
 
-static void transform_blacs_slice(MeshFFT &fft, const std::vector<int> &iks,
+static void transform_blacs_slice(SpatialFFT &fft, const std::vector<int> &iks,
                                   const std::vector<Vector3_Order<int>> &rs,
                                   std::map<Vector3_Order<int>, Matz> &blocks,
                                   std::size_t elements, double sign)
 {
     if (!elements) return;
-    std::vector<MeshFFT::QSource> src(iks.size());
+    std::vector<SpatialFFT::QSource> src(iks.size());
     std::vector<cplxdb *> dst;
     for (std::size_t i = 0; i < rs.size(); ++i)
     {
-        auto *data = blocks.at(rs[i]).ptr();
+        cplxdb *data = blocks.at(rs[i]).ptr();
         src.at(iks[i]) = {data, false};
         dst.push_back(data);
     }
@@ -1130,9 +1136,10 @@ std::map<Vector3_Order<int>, Matz> get_dmat_cplx_Rs_kblacs_para(
                   kblacs_ctxt.comm_kpoint_h.comm);
     if (nk_sum != n_kpoints)
         throw LIBRPA_RUNTIME_ERROR("k-point BLACS context has inconsistent k-point distribution");
-    const auto period = local_mesh(kblacs_ctxt.comm_kpoint_h, kfrac_list, Rs, nk_local);
-    std::optional<MeshFFT> fft;
-    if (period) fft.emplace(MeshFFT::Kind::q_to_r, *period, Matrix3::IDENTITY, kfrac_list);
+    const std::optional<std::array<int, 3>> period =
+        local_mesh(kblacs_ctxt.comm_kpoint_h, kfrac_list, Rs, nk_local);
+    std::optional<SpatialFFT> fft;
+    if (period) fft.emplace(SpatialFFT::Kind::q_to_r, *period, Matrix3::IDENTITY, kfrac_list);
     Matz kmat;
     if (!fft) kmat.resize(nk_local, n_elem, MAJOR::COL);
 
@@ -1286,7 +1293,7 @@ public:
         std::vector<K> full;
         for (const auto &star : ctx.kstars)
             for (const auto &member : star.members) full.push_back(member.k_bz);
-        auto mesh = MeshFFT::mesh_period(full);
+        auto mesh = SpatialFFT::mesh_period(full);
         if (!mesh) return;
 
         std::map<R, std::size_t> index;
@@ -1328,8 +1335,8 @@ public:
     {
         if (!ready_ && elements_ && !local_k_.empty())
         {
-            MeshFFT fft(MeshFFT::Kind::q_to_r, *mesh_, Matrix3::IDENTITY, local_k_);
-            std::vector<MeshFFT::QSource> src;
+            SpatialFFT fft(SpatialFFT::Kind::q_to_r, *mesh_, Matrix3::IDENTITY, local_k_);
+            std::vector<SpatialFFT::QSource> src;
             std::vector<cplxdb *> dst;
             for (std::size_t i = 0; i < local_k_.size(); ++i)
                 src.push_back({data_.data() + i * elements_, false});
@@ -1925,9 +1932,10 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
     std::vector<Vector3_Order<double>> member_ks;
     if (plan)
         for (const auto &column : plan->columns) member_ks.push_back(column.k);
-    const auto period = plan ? std::nullopt : local_mesh(kblacs_ctxt.comm_kpoint_h, kfrac_list, Rs, nk_local);
-    std::optional<MeshFFT> fft;
-    if (period) fft.emplace(MeshFFT::Kind::q_to_r, *period, Matrix3::IDENTITY, kfrac_list);
+    const std::optional<std::array<int, 3>> period =
+        plan ? std::nullopt : local_mesh(kblacs_ctxt.comm_kpoint_h, kfrac_list, Rs, nk_local);
+    std::optional<SpatialFFT> fft;
+    if (period) fft.emplace(SpatialFFT::Kind::q_to_r, *period, Matrix3::IDENTITY, kfrac_list);
     Matz kmat;
     if (!fft) kmat.resize(nk_local, n_elem, MAJOR::COL);
     global::profiler.stop("gf_workspace_init");
@@ -1960,6 +1968,8 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
 #pragma omp parallel for schedule(static) if (n_states > 64)
             for (int ib = 0; ib != n_states; ++ib)
             {
+                // green_spectral_amplitude carries the upstream time-ordered
+                // branch sign and covers the finite-temperature reference too.
                 scales[ib] = !band_mask.empty() && !band_mask[ib]
                     ? 0.0
                     : mf.green_spectral_amplitude(
@@ -2011,7 +2021,7 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
         if (fft)
         {
             global::profiler.start("gf_k_to_R_local", LIBRPA_VERBOSE_DEBUG);
-            transform_blacs_slice(*fft, iks_local, Rs, gf_tau, n_elem, tau > 0 ? 1. : -1.);
+            transform_blacs_slice(*fft, iks_local, Rs, gf_tau, n_elem, 1.);
             global::profiler.stop("gf_k_to_R_local");
             gf.emplace(tau, std::move(gf_tau));
             continue;
@@ -2024,7 +2034,7 @@ static std::map<double, std::map<Vector3_Order<int>, Matz>> gf_kblacs_impl(
             global::profiler.start("gf_k_to_R_local", LIBRPA_VERBOSE_DEBUG);
             Matz rmat(nR_this, n_elem, MAJOR::COL);
             project_k_slice(kfrac_list, iks_local, Rs_all.data() + pid * nR_max * 3,
-                            nR_this, kmat, rmat, tau > 0 ? 1. : -1., MAJOR::ROW, plan ? &member_ks : nullptr);
+                            nR_this, kmat, rmat, 1., MAJOR::ROW, plan ? &member_ks : nullptr);
             global::profiler.stop("gf_k_to_R_local");
 
             const size_t count = static_cast<size_t>(nR_this) * n_elem;
@@ -2223,7 +2233,8 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
 
     for (const auto tau : imagtimes)
     {
-        const double tau_sign = tau > 0.0 ? 1.0 : -1.0;
+        // The Green's-function amplitude already carries the tau branch sign.
+        const double tau_sign = 1.0;
         StarFourierBatch batch(symmetry_context, n_Rs_all, Rs_all, nR_max, n_aos, block_size_total);
         for (int pid = 0; pid != kblacs_ctxt.comm_kpoint_h.nprocs; ++pid)
         {
@@ -2265,6 +2276,8 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
 #pragma omp parallel for schedule(static) if (n_states > 64)
                 for (int ib = 0; ib != n_states; ++ib)
                 {
+                    // green_spectral_amplitude carries the upstream time-ordered
+                    // branch sign and covers the finite-temperature reference too.
                     scales[ib] = !band_mask.empty() && !band_mask[ib]
                         ? 0.0
                         : mf.green_spectral_amplitude(ispin, ik, ib, tau, kpoint_weight);
@@ -2336,7 +2349,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para(
                                                    Rs_all[index + 2]};
                         const auto angle = -(k_for_phase * R) * TWO_PI;
                         const cplxdb phase{std::cos(angle), std::sin(angle)};
-                        const cplxdb factor = star_factor * tau_sign * phase;
+                        const cplxdb factor = star_factor * phase;
                         const std::size_t R_offset =
                             static_cast<std::size_t>(iR) * block_size_total;
                         for (const auto &atom_i_blocks : rotated_blocks)
@@ -2561,7 +2574,6 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para_spinor(
 
     for (const auto tau : imagtimes)
     {
-        const double tau_sign = tau > 0.0 ? 1.0 : -1.0;
         for (int pid = 0; pid != kblacs_ctxt.comm_kpoint_h.nprocs; ++pid)
         {
             const int nR_this = n_Rs_all[pid];
@@ -2588,14 +2600,20 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para_spinor(
                 const auto kpoint_weight =
                     static_cast<double>(star.members.size()) / full_k_count;
 
+                const bool thermal = mf.get_fermi_dirac_reference().enabled;
                 std::vector<double> scales(n_states);
 #pragma omp parallel for schedule(static) if (n_states > 64)
                 for (int ib = 0; ib != n_states; ++ib)
                 {
+                    // master_ghj: the finite-temperature Fermi-Dirac amplitude
+                    // carries its own exponential and branch sign.
+                    if (thermal)
+                    {
+                        scales[ib] = mf.green_spectral_amplitude(ispin, ik, ib, tau, kpoint_weight);
+                        continue;
+                    }
                     const double wg_occ = mf.get_weight()[ispin](ik, ib) * scale_spin;
-                    const double prefac = tau > 0.0
-                        ? std::max(0.0, kpoint_weight - wg_occ)
-                        : wg_occ;
+                    const double prefac = gf_imagtime_weight(tau, wg_occ, kpoint_weight);
                     double scale = -tau * (mf.get_eigenvals()[ispin](ik, ib) - mf.get_efermi());
                     if (scale > 0.0) scale = 0.0;
                     scales[ib] = std::exp(scale) * prefac;
@@ -2725,7 +2743,7 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_kblacs_para_spinor(
                                                            Rs_all[index + 2]};
                                 const auto angle = -(k_for_phase * R) * TWO_PI;
                                 const cplxdb phase{std::cos(angle), std::sin(angle)};
-                                const cplxdb factor = star_factor * tau_sign * phase;
+                                const cplxdb factor = star_factor * phase;
                                 const ComplexMatrix *channel_blocks[4] = {
                                     &pair_out.b00, &pair_out.b01, &pair_out.b10, &pair_out.b11};
                                 for (int s = 0; s != 4; ++s)

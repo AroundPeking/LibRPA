@@ -34,7 +34,7 @@ namespace
 void assert_complex_close(const std::complex<double> &actual, const std::complex<double> &expected,
                           const double tolerance)
 {
-    if (std::abs(actual - expected) >= tolerance)
+    if (!(std::abs(actual - expected) < tolerance))
     {
         std::cerr << "actual=" << actual << " expected=" << expected
                   << " diff=" << std::abs(actual - expected) << std::endl;
@@ -296,7 +296,8 @@ void assert_wq_rspace_maps_close(
     const atom_mapping<std::map<Vector3_Order<int>, matrix_m<std::complex<double>>>>::pair_t_old
         &actual,
     const atom_mapping<std::map<Vector3_Order<int>, matrix_m<std::complex<double>>>>::pair_t_old
-        &expected)
+        &expected,
+    double scale = 1.0)
 {
     for (const auto &[atom_i, expected_row] : expected)
     {
@@ -308,12 +309,13 @@ void assert_wq_rspace_maps_close(
             {
                 assert(actual.at(atom_i).at(atom_j).count(R) != 0);
                 const auto &actual_block = actual.at(atom_i).at(atom_j).at(R);
-                if (std::abs(actual_block(0, 0) - expected_block(0, 0)) >= 1e-12)
+                const auto target = scale * expected_block(0, 0);
+                if (!(std::abs(actual_block(0, 0) - target) < 1e-12))
                 {
                     std::cerr << "atom_pair=(" << atom_i << "," << atom_j << ") R=("
                               << R.x << "," << R.y << "," << R.z << ")" << std::endl;
                 }
-                assert_complex_close(actual_block(0, 0), expected_block(0, 0), 1e-12);
+                assert_complex_close(actual_block(0, 0), target, 1e-12);
             }
         }
     }
@@ -323,12 +325,12 @@ void assert_wq_rspace_maps_close(
 // to +1 and a missing normalization changes its height by a factor of three.
 void test_wc_fourier_single_mode()
 {
-    const auto pbc = make_wq_full_pbc();
-    const auto &comm = global::mpi_comm_global_h;
+    const PeriodicBoundaryData pbc = make_wq_full_pbc();
+    const MpiCommHandler &comm = global::mpi_comm_global_h;
     const AtomicBasis basis(std::vector<std::size_t>{2, 19});
     std::map<double, std::map<Vector3_Order<double>, Matz>> dense;
     atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old pairs;
-    for (const auto &q : pbc.klist)
+    for (const Vector3_Order<double> &q : pbc.klist)
     {
         Matz row(2, 19, MAJOR::ROW), col(2, 19, MAJOR::COL);
         for (int i = 0; i < 2; ++i)
@@ -339,26 +341,157 @@ void test_wc_fourier_single_mode()
         dense[0.5][q] = std::move(col);
     }
     FFTTestLog log;
-    const auto wr = FT_Wc_freq_q(comm, dense, pbc, true);
-    assert(dense.empty());
-    const auto atom = FT_Wc_q2R(comm, basis, SymmetryContext{}, pairs, TFGrids{}, pbc,
-                                 pbc.Rlist, false, "", false);
-    log.check_fft("FFTW dense Wc q->R batches: ");
-    log.check_fft("FFTW atom-pair Wc q->R blocks: ");
-    for (const auto &r : pbc.Rlist)
+    const std::map<double, std::map<Vector3_Order<int>, Matz>> wr =
+        FT_Wc_freq_q(comm, dense, pbc, false);
+    const atom_mapping<std::map<Vector3_Order<int>, Matz>>::pair_t_old shared =
+        FT_Wc_q2R(comm, basis, SymmetryContext{}, pairs, TFGrids{}, pbc,
+                  pbc.Rlist, false, "", false);
+    for (const Vector3_Order<double> &q : pbc.klist)
     {
-        const auto &x = wr.at(0.5).at(r);
-        const auto &y = atom.at(0).at(1).at(r);
+        const std::complex<double> expected =
+            std::complex<double>(1, -3) * std::polar(1., -TWO_PI * q.x);
+        assert_complex_close(pairs.at(0).at(1).at(q)(0, 0), expected, 1.e-12);
+        assert_complex_close(dense.at(0.5).at(q)(0, 0), expected, 1.e-12);
+    }
+
+    // A weak reference observes reuse without making the tile shared.
+    std::vector<std::weak_ptr<std::valarray<cplxdb>>> original;
+    for (const std::pair<const Vector3_Order<double>, Matz> &q_entry : pairs.at(0).at(1))
+        original.push_back(q_entry.second.sptr());
+    const atom_mapping<std::map<Vector3_Order<int>, Matz>>::pair_t_old atom =
+        FT_Wc_q2R(comm, basis, SymmetryContext{}, std::move(pairs), TFGrids{},
+                  pbc, pbc.Rlist, false, "", false);
+    log.check_fft("FFT dense Wc q->R batches: ");
+    log.check_fft("FFT atom-pair Wc q->R blocks: ");
+    for (std::size_t i = 0; i < original.size(); ++i)
+        assert(original[i].lock() == atom.at(0).at(1).at(pbc.Rlist[i]).sptr());
+    for (const Vector3_Order<int> &r : pbc.Rlist)
+    {
+        const Matz &x = wr.at(0.5).at(r);
+        const Matz &y = atom.at(0).at(1).at(r);
         assert(x.major() == MAJOR::COL && y.major() == MAJOR::ROW);
         for (int i = 0; i < 2; ++i)
             for (int j = 0; j < 19; ++j)
             {
-                const auto expected = (r.x + 1) % 3 == 0 ? std::complex<double>(i + 1, j - 3)
-                                                         : std::complex<double>{};
+                const std::complex<double> expected =
+                    (r.x + 1) % 3 == 0 ? std::complex<double>(i + 1, j - 3)
+                                       : std::complex<double>{};
                 assert_complex_close(x(i, j), expected, 1.e-12);
                 assert_complex_close(y(i, j), expected, 1.e-12);
+                assert_complex_close(shared.at(0).at(1).at(r)(i, j), expected, 1.e-12);
             }
     }
+
+    // Translated representatives must give the same periodic FFT output.
+    PeriodicBoundaryData translated = pbc;
+    for (Vector3_Order<int> &r : translated.Rlist) r.x += 6;
+    FFTTestLog periodic;
+    const std::map<double, std::map<Vector3_Order<int>, Matz>> shifted =
+        FT_Wc_freq_q(comm, dense, translated, true);
+    assert(dense.empty());
+    periodic.check_fft("FFT dense Wc q->R batches: ");
+    for (const Vector3_Order<int> &r : translated.Rlist)
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 19; ++j)
+                assert_complex_close(shifted.at(0.5).at(r)(i, j),
+                                     wr.at(0.5).at({r.x - 6, r.y, r.z})(i, j), 1.e-12);
+}
+
+void test_wc_time_reversal_fft()
+{
+    const PeriodicBoundaryData pbc = make_wq_reduced_pbc();
+    const AtomicBasis basis(std::vector<std::size_t>{1});
+    atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old input;
+    const cplxdb z{0.25, 0.75};
+    add_scalar_wq_block(input, 0, 0, pbc.klist.at(0), {1., 0.});
+    add_scalar_wq_block(input, 0, 0, pbc.klist.at(1), z);
+    FFTTestLog log;
+    const atom_mapping<std::map<Vector3_Order<int>, Matz>>::pair_t_old wr =
+        FT_Wc_q2R(global::mpi_comm_global_h, basis, {}, std::move(input),
+                  TFGrids{}, pbc, pbc.Rlist, false, "", false);
+    log.check_fft("FFT atom-pair Wc q->R blocks: ");
+    for (const Vector3_Order<int> &r : pbc.Rlist)
+    {
+        const cplxdb phase = std::polar(1., -TWO_PI * r.x / 3.);
+        const double expected = (1. + 2. * (z * phase).real()) / 3.;
+        assert_complex_close(wr.at(0).at(0).at(r)(0, 0), expected, 1.e-12);
+    }
+}
+
+void test_wq_to_wr_reuses_ordered_blocks()
+{
+    const auto &comm = global::mpi_comm_global_h;
+    const auto pbc = make_wq_full_pbc();
+    const AtomicBasis basis(std::vector<std::size_t>{2, 3});
+    const TFGrids tfg;
+    const SymmetryContext ctx;
+    ap_n_map<std::map<Vector3_Order<double>, Matz>> wq;
+    for (const auto &q : pbc.klist)
+    {
+        auto &block = wq[0][1][q] = Matz(2, 3, MAJOR::ROW);
+        if (q == pbc.klist.at(1))
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 3; ++j)
+                    block(i, j) = {1.0 + 3 * i + j, 2.0 * i - j};
+        wq[1][0][q] = block.get_transpose(true);
+    }
+
+    auto wr = FT_Wc_q2R(comm, basis, ctx, wq, tfg, pbc, pbc.Rlist, false, "", false);
+    auto &input = wq.at(0).at(1).at(pbc.klist.at(1));
+    const auto check_ordered_blocks = [&]()
+    {
+        for (const auto &r : pbc.Rlist)
+        {
+            const auto &ij = wr.at(0).at(1).at(r);
+            const auto &ji = wr.at(1).at(0).at((-r) % pbc.period);
+            assert(ij.nr() == 2 && ij.nc() == 3 && ij.is_row_major());
+            assert(ji.nr() == 3 && ji.nc() == 2 && ji.is_row_major());
+            const auto phase = std::polar(1.0 / 3.0, -TWO_PI * r.x / 3.0);
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 3; ++j)
+                {
+                    const auto expected = input(i, j) * phase;
+                    assert_complex_close(ij(i, j), expected, 1e-12);
+                    assert_complex_close(ji(j, i), std::conj(expected), 1e-12);
+                }
+        }
+    };
+    check_ordered_blocks();
+
+    // A weak reference distinguishes reuse from a fresh allocation at the same address.
+    const auto r = pbc.Rlist.front();
+    const auto &block = wr.at(0).at(1).at(r);
+    const std::weak_ptr<std::valarray<cplxdb>> storage = block.sptr();
+    const auto *values = block.ptr();
+
+    // A new nonzero input must overwrite the old data in both directions.
+    input *= cplxdb{0.25, -0.75};
+    wq.at(1).at(0).at(pbc.klist.at(1)) = input.get_transpose(true);
+    // Move private q tiles as in GW. The reverse output still has a reader.
+    const auto held = wr.at(1).at(0).at(r);
+    const auto snapshot = held.copy();
+    auto next = wq;
+    for (auto &[i, row] : next)
+        for (auto &[j, tiles] : row)
+            for (auto &[q, tile] : tiles)
+                tile = tile.copy();
+    wr = FT_Wc_q2R(comm, basis, ctx, std::move(next), tfg, pbc, pbc.Rlist, false, "", false,
+                   std::move(wr));
+    assert(held.sptr() != wr.at(1).at(0).at(r).sptr());
+    for (std::size_t i = 0; i < held.size(); ++i)
+        assert(held.ptr()[i] == snapshot.ptr()[i]);
+    assert(storage.lock() == wr.at(0).at(1).at(r).sptr());
+    assert(wr.at(0).at(1).at(r).ptr() == values);
+    check_ordered_blocks();
+
+    wq.erase(1);
+    input.zero_out();
+    wr = FT_Wc_q2R(comm, basis, ctx, wq, tfg, pbc, {r}, false, "", false, std::move(wr));
+    assert(wr.size() == 1 && wr.at(0).at(1).size() == 1);
+    const auto &updated = wr.at(0).at(1).at(r);
+    assert(storage.lock() == updated.sptr() && updated.ptr() == values);
+    for (std::size_t i = 0; i < updated.size(); ++i)
+        assert(updated.ptr()[i] == cplxdb{});
 }
 
 void test_wq_to_wr_symmetry_reduced_q_matches_full_bz()
@@ -411,11 +544,30 @@ void test_wq_to_wr_symmetry_reduced_q_matches_full_bz()
     const auto expected = librpa_int::FT_Wc_q2R(
         librpa_int::global::mpi_comm_global_h, basis_abf, no_symmetry, wq_full,
         dummy_tfg, pbc_full, pbc_full.Rlist, false, "", false);
-    const auto actual = librpa_int::FT_Wc_q2R(
+    FFTTestLog log;
+    auto actual = librpa_int::FT_Wc_q2R(
         librpa_int::global::mpi_comm_global_h, basis_abf, ctx, wq_sym,
         dummy_tfg, pbc_sym, pbc_sym.Rlist, false, "", true);
 
+    log.check_fft("FFT atom-pair Wc q->R blocks: ");
     assert_wq_rspace_maps_close(actual, expected);
+
+    const auto r = pbc_sym.Rlist.front();
+    const std::weak_ptr<std::valarray<cplxdb>> storage = actual.at(0).at(1).at(r).sptr();
+    const auto *values = actual.at(0).at(1).at(r).ptr();
+
+    // The q-star transform is linear. Repeating the same input would
+    // also pass if the transform simply returned the previous output.
+    constexpr double SCALE = 0.375;
+    for (auto &[i, row] : wq_sym)
+        for (auto &[j, blocks] : row)
+            for (auto &[q, block] : blocks)
+                block *= SCALE;
+    actual = FT_Wc_q2R(global::mpi_comm_global_h, basis_abf, ctx, wq_sym, dummy_tfg,
+                       pbc_sym, pbc_sym.Rlist, false, "", true, std::move(actual));
+    assert(storage.lock() == actual.at(0).at(1).at(r).sptr());
+    assert(actual.at(0).at(1).at(r).ptr() == values);
+    assert_wq_rspace_maps_close(actual, expected, SCALE);
 }
 
 /*!
@@ -508,6 +660,53 @@ void test_wq_to_wr_antiunitary_member_conjugates()
         dummy_tfg, pbc_sym, pbc_sym.Rlist, false, "", true);
 
     assert_wq_rspace_maps_close(actual, expected);
+}
+
+// Inversion swaps the two diagonal blocks, which can live on different
+// ranks. The reversed off-diagonal comes from the conjugate upper block.
+void test_symmetry_wr_distributed_pairs_partial_cells()
+{
+    const PeriodicBoundaryData pbc = make_wq_reduced_pbc();
+    const SymmetryContext ctx = make_two_atom_inversion_context(pbc);
+    const MpiCommHandler& comm = global::mpi_comm_global_h;
+    AtomicBasis basis(std::vector<std::size_t>{1, 1});
+    basis.set_l_shells({{0}, {0}});
+    const std::vector<Vector3_Order<int>> cells{{1, 0, 0}, {-1, 0, 0}};
+    const std::vector<atpair_t> pairs{{0, 0}, {1, 1}, {0, 1}};
+    const std::vector<cplxdb> gamma{1.5, 1.5, 0.4};
+    const std::vector<cplxdb> plus{2.1, 1.4, {-0.7, 0.5}};
+    const std::vector<cplxdb> minus{1.4, 2.1, {-0.7, -0.5}};
+    atom_mapping<std::map<Vector3_Order<double>, Matz>>::pair_t_old inputs;
+    for (std::size_t p = global::myid_global; p < pairs.size(); p += comm.nprocs)
+    {
+        const atom_t i = pairs[p].first;
+        const atom_t j = pairs[p].second;
+        add_scalar_wq_block(inputs, i, j, pbc.klist[0], gamma[p]);
+        add_scalar_wq_block(inputs, i, j, pbc.klist[1], plus[p]);
+    }
+    const atom_mapping<std::map<Vector3_Order<int>, Matz>>::pair_t_old result =
+        FT_Wc_q2R(comm, basis, ctx, inputs, TFGrids{}, pbc, cells, false, "", true);
+    assert(result.size() == inputs.size());
+    for (std::size_t p = 0; p < pairs.size(); ++p)
+    {
+        const atom_t i = pairs[p].first;
+        const atom_t j = pairs[p].second;
+        if (p % comm.nprocs != static_cast<std::size_t>(global::myid_global))
+        {
+            assert(!result.count(i) || !result.at(i).count(j));
+            continue;
+        }
+        const std::map<Vector3_Order<int>, Matz>& blocks = result.at(i).at(j);
+        assert(blocks.size() == cells.size());
+        assert(inputs.at(i).at(j).at(pbc.klist[1])(0, 0) == plus[p]);
+        for (const Vector3_Order<int>& r : cells)
+        {
+            const cplxdb phase = std::polar(1., -TWO_PI * r.x / 3.);
+            const cplxdb expected =
+                (gamma[p] + phase * plus[p] + std::conj(phase) * minus[p]) / 3.;
+            assert(std::abs(blocks.at(r)(0, 0) - expected) < 1e-12);
+        }
+    }
 }
 
 void test_wq_to_wr_symmetry_collective_handles_empty_local_rank()
@@ -1006,6 +1205,84 @@ void test_parallel_matrix_export(const BlacsCtxtHandler &blacs_h)
     check(1.0);
     check(std::complex<double>(1.0, 0.0));
     global::lib_printf_root("Parallel Matrix Market/CSC export: real/complex COL/ROW controls passed\n");
+}
+
+void test_wc_rejects_invalid_nodes(const BlacsCtxtHandler &blacs, bool repeat_time)
+{
+    const auto &comm = blacs.comm_h();
+    PeriodicBoundaryData pbc;
+    pbc.set_latvec({1., 0., 0., 0., 1., 0., 0., 0., 1.});
+    pbc.set_kgrids_kvec(1, 1, 1, {0., 0., 0.});
+    const AtomicBasis basis(std::vector<std::size_t>{1});
+    ArrayDesc desc(blacs);
+    desc.init(1, 1, 1, 1, 0, 0);
+    const auto &q = pbc.klist.front();
+    const auto &r = pbc.Rlist.front();
+
+    // Only the owner repeats a node. Empty ranks must also throw.
+    TFGrids grid(2);
+    grid.generate_evenspaced_tf(0.005, comm.is_root() && !repeat_time ? 0. : 0.5,
+                                0.005, comm.is_root() && repeat_time ? 0. : 0.5);
+    std::map<double, ap_n_map<std::map<Vector3_Order<double>, Matz>>> pairs;
+    std::map<double, std::map<Vector3_Order<double>, Matz>> dense;
+    std::map<double, std::map<Vector3_Order<int>, Matd>> gamma;
+    for (double freq : grid.get_freq_nodes())
+    {
+        if (comm.is_root()) pairs[freq][0][0][q] = Matz(1, 1, MAJOR::ROW);
+        dense[freq][q] = Matz(desc.m_loc(), desc.n_loc(), MAJOR::ROW);
+        gamma[freq][r] = Matd(desc.m_loc(), desc.n_loc(), MAJOR::ROW);
+    }
+    const auto expected = repeat_time ? "distinct finite time nodes"
+                                      : "distinct finite frequency nodes";
+    const auto expect_rejection = [expected](auto transform) {
+        try
+        {
+            transform();
+        }
+        catch (const std::runtime_error &error)
+        {
+            if (std::string(error.what()).find(expected) != std::string::npos)
+                return;
+            throw;
+        }
+        throw std::runtime_error("Wc accepted invalid grid nodes");
+    };
+#ifdef LIBRPA_USE_LIBRI
+    if (!repeat_time)
+    {
+        // Screening also consumes frequency-keyed response tiles directly.
+        MeanField mf(1, 1, 1, 1, 1);
+        const SymmetryContext symmetry;
+        KPointBlacsParallelContext ctx(KPointBlacsProcessShape{1, comm.nprocs}, comm.comm, 1);
+        Chi0 chi0(mf, basis, basis, pbc, symmetry, grid, ctx, desc, false, false);
+        expect_rejection([&] {
+            compute_Wc_freq_q(chi0, {}, {}, 0., false, 0, {}, nullptr, blacs, desc);
+        });
+    }
+#endif
+    expect_rejection([&] {
+        CT_FT_Wc_q2R_freq2time(comm, basis, pairs, grid, pbc, pbc.Rlist, ".");
+    });
+    expect_rejection([&] {
+        CT_Wc_freq2time_q(comm, basis, std::move(pairs), grid, 1, pbc.Rlist, pbc.klist);
+    });
+    expect_rejection([&] { CT_FT_Wc_freq_q(comm, dense, pbc, grid, true); });
+    expect_rejection([&] { CT_FT_Wc_freq_q_real(comm, dense, pbc, grid); });
+    expect_rejection([&] { CT_Wc_gamma_real(gamma, pbc, grid, false, 0, -1, false, ".", desc, basis); });
+
+    TFGrids nonfinite(1);
+    const auto inf = std::numeric_limits<double>::infinity();
+    nonfinite.generate_evenspaced_tf(repeat_time ? 0.005 : inf, 0., repeat_time ? inf : 0.005, 0.);
+    expect_rejection([&] { CT_FT_Wc_freq_q(comm, dense, pbc, nonfinite, true); });
+    const std::size_t expected_keys = comm.is_root() && !repeat_time ? 1 : 2;
+    assert(dense.size() == expected_keys && gamma.size() == expected_keys);
+
+    // Zero intervals are unambiguous for a single node.
+    TFGrids single(1);
+    single.generate_evenspaced_tf(0.005, 0., 0.005, 0.);
+    if (gamma.size() == 2) gamma.erase(grid.get_freq_nodes()[1]);
+    const auto out = CT_Wc_gamma_real(gamma, pbc, single, false, 0, -1, false, ".", desc, basis);
+    assert(out.size() == 1 && out.count(0.005) == 1);
 }
 
 void test_compressed_wc_cosine_consumes_frequency_tiles()
@@ -1913,8 +2190,11 @@ int main(int argc, char *argv[])
         test_head_only_trace_logdet_can_use_reduced_response(blacs_h);
         test_trace_logdet_accounts_for_complex_row_pivot(blacs_h);
         test_wc_fourier_single_mode();
+        test_wc_time_reversal_fft();
+        test_wq_to_wr_reuses_ordered_blocks();
         test_wq_to_wr_symmetry_reduced_q_matches_full_bz();
         test_wq_to_wr_antiunitary_member_conjugates();
+        test_symmetry_wr_distributed_pairs_partial_cells();
         test_wq_to_wr_symmetry_collective_handles_empty_local_rank();
         test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h, 2);
         test_dense_wq_to_wr_symmetry_reduced_q_matches_full_bz(blacs_h, 1);
@@ -1930,6 +2210,8 @@ int main(int argc, char *argv[])
         test_parallel_matrix_export(blacs_h);
         test_dense_wc_gamma_atom_pair_export(blacs_h);
         test_dense_wc_gamma_atom_pair_export(blacs_h, false);
+        test_wc_rejects_invalid_nodes(blacs_h, true);
+        test_wc_rejects_invalid_nodes(blacs_h, false);
         test_compressed_wc_cosine_consumes_frequency_tiles();
         test_dense_wc_gamma_ct_handles_default_empty_tiles();
         test_dense_wc_real_ct_projects_large_imaginary_residual();

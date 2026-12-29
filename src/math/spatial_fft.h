@@ -3,6 +3,7 @@
 #include <array>
 #include <complex>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "matrix3.h"
@@ -27,22 +28,21 @@ public:
         q_to_r
     };
 
+    // Infer a complete Cartesian product in fractional coordinates, modulo
+    // reciprocal lattice vectors. A single common shift and any order are valid.
+    static std::optional<std::array<int, 3>> mesh_period(
+        const std::vector<Vector3_Order<double>> &points);
+
     SpatialFFT(Kind kind, const std::array<int, 3> &period, const Matrix3 &lat,
                const std::vector<Vector3_Order<double>> &qs);
     ~SpatialFFT();
-    bool available() const { return bool(plan_); }
     std::size_t scratch_bytes() const;
 
-    // Sources and destinations follow the caller's R and q orders. A false
-    // return leaves the destination untouched for the direct transform.
+    // Missing inputs are zero. Only the requested outputs are scattered.
+    // The inverse always normalizes by the full period, even for a subset.
     template <class T>
-    bool r_to_q(const Cells &rs, const std::vector<const T *> &src, const std::vector<Z *> &dst,
+    void r_to_q(const Cells &rs, const std::vector<const T *> &src, const std::vector<Z *> &dst,
                 std::size_t elements, double scale);
-    // A real input can hold the independent Fourier coefficients in place.
-    // The q-pair destinations are exclusive planes, null for redundant modes.
-    using RealPlanes = std::array<double *, 2>;
-    bool r_to_q_packed(const Cells &rs, const std::vector<double *> &src,
-                       const std::vector<RealPlanes> &planes, std::size_t elements, double scale);
     // Coulomb blocks can be sparse in q. Read a missing block as zero and
     // conjugate time-reversal partners while packing the worker's tile.
     struct QSource
@@ -50,9 +50,17 @@ public:
         const Z *data;
         bool conjugate;
     };
-    bool q_to_r_real(const Cells &rs, const std::vector<QSource> &src,
+    void q_to_r_real(const Cells &rs, const std::vector<QSource> &src,
                      const std::vector<double *> &dst, std::size_t elements);
-    bool q_to_r(const Cells &rs, const std::vector<const Z *> &src, const std::vector<Z *> &dst,
-                std::size_t elements);
+    // A complete tile is gathered before any scatter. The destination may
+    // reuse the same distinct full blocks at identical element offsets.
+    // Partial overlaps between different tiles are not supported.
+    // scale multiplies the normalized inverse (use N for preweighted input).
+    void q_to_r(const Cells &rs, const std::vector<QSource> &src, const std::vector<Z *> &dst,
+                std::size_t elements, double scale = 1.);
+    // Column-major BLACS staging buffers have shape (local k or R, elements).
+    void q_to_r_interleaved(const Cells &rs, const Z *src, Z *dst,
+                            std::size_t elements, double scale);
 };
+
 }  // namespace librpa_int
