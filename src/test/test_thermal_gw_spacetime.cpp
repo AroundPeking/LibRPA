@@ -7,6 +7,7 @@
 #include <limits>
 #include <stdexcept>
 
+#include "../utils/dev_options.h"
 #include "../core/epsilon.h"
 #include "../core/gw.h"
 #include "../io/global_io.h"
@@ -152,8 +153,8 @@ void check(MAJOR major, int nk, int nabf = 2)
     // The opt-in full tetrahedron path expands the real-space contraction domain,
     // but must fold the completed four-sector Sigma back to exactly the original
     // BvK block set before returning to the caller.
-    setenv("LIBRPA_TETRA_FULL_GW", "enabled", 1);
-    setenv("LIBRPA_TETRA_IMAGE_FACTOR", "3", 1);
+    global::dev_opts.tetra_full_gw = true;
+    global::dev_opts.tetra_image_factor = 3;
     const auto tetrahedron_result = gw.build_thermal_spacetime(abf, cs, wc, desc, transform);
     const auto tetrahedron_grid =
         build_tetrahedron_unfolded_grid(pbc.period, tetrahedron_unfolded_image_factors());
@@ -217,8 +218,8 @@ void check(MAJOR major, int nk, int nabf = 2)
                     tetrahedron_error = std::max(tetrahedron_error, std::abs(actual - expected));
                     tetrahedron_scale = std::max(tetrahedron_scale, std::abs(expected));
                 }
-    unsetenv("LIBRPA_TETRA_IMAGE_FACTOR");
-    unsetenv("LIBRPA_TETRA_FULL_GW");
+    global::dev_opts.tetra_image_factor = 3;
+    global::dev_opts.tetra_full_gw = false;
     bool tetrahedron_valid = true;
     for (const auto &[spin, frequency_blocks] : tetrahedron_result.blocks)
         for (const auto &[label, pairs] : frequency_blocks)

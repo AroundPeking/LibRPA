@@ -3224,13 +3224,13 @@ bool collective_tetrahedron_flag(const MpiCommHandler &comm_h, bool (*query)(), 
 bool collective_tetrahedron_full_gw_requested(const MpiCommHandler &comm_h)
 {
     return collective_tetrahedron_flag(comm_h, &tetrahedron_full_gw_requested,
-                                       "LIBRPA_TETRA_FULL_GW");
+                                       "tetra_full_gw");
 }
 
 bool collective_tetrahedron_source_g_requested(const MpiCommHandler &comm_h)
 {
     return collective_tetrahedron_flag(comm_h, &tetrahedron_source_g_requested,
-                                       "LIBRPA_TETRA_SOURCE_G");
+                                       "tetra_source_g");
 }
 
 bool thermal_gf_all_times_are_real(

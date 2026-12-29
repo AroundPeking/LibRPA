@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "../utils/dev_options.h"
 #include "../core/tetrahedron_quadrature.h"
 #include "../core/thermal_occupation.h"
 #include "../core/timefreq.h"
@@ -568,9 +569,9 @@ void check_direct_bandpair_tetrahedron_reference(const Fixture &fixture)
     Chi0 chi(mf, ds->basis_wfc, ds->basis_aux, ds->pbc, ds->symmetry_context, ds->tfg,
              ds->scfk_blacs_ctxt, ds->desc_wfc_kb_full, false, false);
     chi.gf_threshold = 0.0;
-    setenv("LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE", "enabled", 1);
+    global::dev_opts.direct_chi0_bandpair_tetra_reference = true;
     chi.build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_AUTO, cs, {{0, 0}}, ds->basis_aux, no_shrink, ds->blacs_h);
-    unsetenv("LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE");
+    global::dev_opts.direct_chi0_bandpair_tetra_reference = false;
 
     const auto quadrature =
         build_periodic_tetrahedron_quadrature(ds->pbc.period, ds->pbc.kfrac_list);
@@ -789,12 +790,12 @@ void check_realspace_tetrahedron_green_function_reference(const Fixture &fixture
     Chi0 chi(mf, ds->basis_wfc, ds->basis_aux, ds->pbc, ds->symmetry_context, ds->tfg,
              ds->scfk_blacs_ctxt, ds->desc_wfc_kb_full, false, false);
     chi.gf_threshold = 0.0;
-    const char *image_factor = std::getenv("LIBRPA_TETRA_TEST_IMAGE_FACTOR");
-    setenv("LIBRPA_TETRA_FULL_GW", "enabled", 1);
-    setenv("LIBRPA_TETRA_IMAGE_FACTOR", image_factor == nullptr ? "5" : image_factor, 1);
+    const int image_factor = 5;
+    global::dev_opts.tetra_full_gw = true;
+    global::dev_opts.tetra_image_factor = image_factor;
     chi.build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_AUTO, cs, {{0, 0}}, ds->basis_aux, no_shrink, ds->blacs_h);
-    unsetenv("LIBRPA_TETRA_IMAGE_FACTOR");
-    unsetenv("LIBRPA_TETRA_FULL_GW");
+    global::dev_opts.tetra_image_factor = 3;
+    global::dev_opts.tetra_full_gw = false;
 
     const auto quadrature =
         build_high_order_periodic_tetrahedron_quadrature(ds->pbc.period, ds->pbc.kfrac_list);
@@ -902,7 +903,7 @@ void check_realspace_tetrahedron_green_function_reference(const Fixture &fixture
         std::cout << "Real-space tetrahedron Green-function max residual: " << max_error
                   << "; actual = " << max_actual << "; expected = " << max_expected
                   << "; q = " << max_q << "; frequency = " << max_frequency
-                  << "; image factor = " << (image_factor == nullptr ? "5" : image_factor)
+                  << "; image factor = " << image_factor
                   << "; nonlocal coefficient = " << nonlocal_coefficient
                   << "; uniform LRI residual = " << max_uniform_error
                   << "; matrix elements checked: " << checked << std::endl;
@@ -1035,9 +1036,9 @@ void check_direct_bandpair_tetrahedron_multiatom_reference(const Fixture &fixtur
     Chi0 chi(mf, ds->basis_wfc, ds->basis_aux, ds->pbc, ds->symmetry_context, ds->tfg,
              ds->scfk_blacs_ctxt, ds->desc_wfc_kb_full, false, false);
     chi.gf_threshold = 0.0;
-    setenv("LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE", "enabled", 1);
+    global::dev_opts.direct_chi0_bandpair_tetra_reference = true;
     chi.build(LIBRPA_ROUTING_LIBRI, LIBRPA_METHOD_AUTO, cs, atpairs, full_aux, shrink_transforms, ds->blacs_h);
-    unsetenv("LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE");
+    global::dev_opts.direct_chi0_bandpair_tetra_reference = false;
 
     const auto quadrature =
         build_periodic_tetrahedron_quadrature(ds->pbc.period, ds->pbc.kfrac_list);

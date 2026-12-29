@@ -709,6 +709,31 @@ void parse_inputfile_to_params(const std::string &fn)
     _parse_bool(dev_opts, use_gpu_q_batch);
     _parse_bool(dev_opts, use_real_dense_gw_wc);
     _parse_bool(dev_opts, use_mixed_type_ddla);
+    _parse_bool(dev_opts, tetra_full_gw);
+    _parse_bool(dev_opts, tetra_source_g);
+    _parse_bool(dev_opts, tetra_q2r_diag);
+    _parse_bool(dev_opts, tetra_gamma_cell_average);
+    _parse_int(dev_opts, tetra_image_factor);
+    _parse_bool(dev_opts, thermal_real_tensor);
+    _parse_bool(dev_opts, thermal_kms_fold);
+    _parse_bool(dev_opts, direct_chi0_bandpair_diag);
+    _parse_bool(dev_opts, direct_chi0_bandpair_vertex_export);
+    _parse_bool(dev_opts, direct_chi0_bandpair_tetra_diag);
+    _parse_bool(dev_opts, direct_chi0_bandpair_tetra_reference);
+    _parse_bool(dev_opts, direct_compressed_sigc_diag);
+    _parse_bool(dev_opts, disable_sigc_rspace_symmetry_diag);
+    _parse_bool(dev_opts, strict2d_qmember_diag);
+    _parse_bool(dev_opts, metal_2d_static_body_audit);
+    _parse_bool(dev_opts, use_gamma_shrink_transform_diag);
+    _parse_bool(dev_opts, wing_gpu);
+    _parse_bool(dev_opts, headwing_fast_full_bz);
+    _parse_bool(dev_opts, exx_gpu);
+    _parse_double(dev_opts, rpa_lambda);
+    if (dev_opts.tetra_image_factor <= 0 || dev_opts.tetra_image_factor % 2 == 0)
+        throw std::runtime_error("tetra_image_factor must be a positive odd integer");
+    if (!std::isfinite(dev_opts.rpa_lambda) || dev_opts.rpa_lambda < 0.0 ||
+        dev_opts.rpa_lambda > 1.0)
+        throw std::runtime_error("rpa_lambda must be a finite number in the interval [0, 1]");
 
     // general runtime parameters
     parser.parse_string("output_dir", stmp, flag);

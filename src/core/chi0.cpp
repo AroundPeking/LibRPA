@@ -73,54 +73,6 @@ using std::map;
 using std::pair;
 using std::vector;
 
-bool disable_chi0_rspace_symmetry_diagnostic_requested(const char *value)
-{
-    if (value == nullptr || value[0] == '\0') return false;
-    if (std::string(value) == "enabled") return true;
-    throw std::invalid_argument(
-        "LIBRPA_DISABLE_CHI0_RSPACE_SYMMETRY_DIAG accepts only the explicit value 'enabled'");
-}
-
-bool use_gamma_shrink_transform_diagnostic_requested(const char *value)
-{
-    if (value == nullptr || value[0] == '\0') return false;
-    if (std::string(value) == "enabled") return true;
-    throw std::invalid_argument(
-        "LIBRPA_USE_GAMMA_SHRINK_TRANSFORM_DIAG accepts only the explicit value 'enabled'");
-}
-
-static bool direct_bandpair_chi0_diagnostic_requested(const char *value)
-{
-    if (value == nullptr || value[0] == '\0') return false;
-    if (std::string(value) == "enabled") return true;
-    throw std::invalid_argument(
-        "LIBRPA_DIRECT_CHI0_BANDPAIR_DIAG accepts only the explicit value 'enabled'");
-}
-
-static bool direct_bandpair_vertex_export_requested(const char *value)
-{
-    if (value == nullptr || value[0] == '\0') return false;
-    if (std::string(value) == "enabled") return true;
-    throw std::invalid_argument(
-        "LIBRPA_DIRECT_CHI0_BANDPAIR_VERTEX_EXPORT accepts only the explicit value 'enabled'");
-}
-
-static bool direct_bandpair_tetrahedron_diagnostic_requested(const char *value)
-{
-    if (value == nullptr || value[0] == '\0') return false;
-    if (std::string(value) == "enabled") return true;
-    throw std::invalid_argument(
-        "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_DIAG accepts only the explicit value 'enabled'");
-}
-
-static bool direct_bandpair_tetrahedron_reference_requested(const char *value)
-{
-    if (value == nullptr || value[0] == '\0') return false;
-    if (std::string(value) == "enabled") return true;
-    throw std::invalid_argument(
-        "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE accepts only the explicit value 'enabled'");
-}
-
 static std::vector<PeriodicTetrahedronQuadraturePoint> build_direct_tetrahedron_quadrature(
     const PeriodicBoundaryData &pbc)
 {
@@ -1200,8 +1152,7 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
             throw LIBRPA_RUNTIME_ERROR("abf_Cs != atbasis_abf for non-shrinking chi0");
     }
 
-    if (direct_bandpair_tetrahedron_reference_requested(
-            std::getenv("LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE")))
+    if (global::dev_opts.direct_chi0_bandpair_tetra_reference)
     {
         run_direct_bandpair_chi0_tetrahedron_reference(Cs, abf_Cs, sinvS, atpairs_ABF);
         return;
@@ -1278,7 +1229,7 @@ void Chi0::build(LibrpaParallelRouting routing, LibrpaMethod method, const Cs_LR
         build_chi0_q_conventional(routing, Cs, atpairs_ABF);
     }
 
-    if (direct_bandpair_chi0_diagnostic_requested(std::getenv("LIBRPA_DIRECT_CHI0_BANDPAIR_DIAG")))
+    if (global::dev_opts.direct_chi0_bandpair_diag)
     {
         run_direct_bandpair_chi0_diagnostic(Cs, abf_Cs, sinvS);
     }
@@ -1411,14 +1362,10 @@ void Chi0::free_gf_Rt()
     this->gf_is_R_tau.clear();
 }
 
-static bool broadcast_env_not_zero(const MpiCommHandler &comm_h, const char *name)
+// Keep every rank on the same development option even if it was set only on rank 0.
+static bool broadcast_dev_option(const MpiCommHandler &comm_h, const bool value)
 {
-    int enabled = 1;
-    if (comm_h.is_root())
-    {
-        const char *val = std::getenv(name);
-        if (val && std::string(val) == "0") enabled = 0;
-    }
+    int enabled = value ? 1 : 0;
     MPI_Bcast(&enabled, 1, MPI_INT, 0, comm_h.comm);
     return enabled != 0;
 }
@@ -1534,11 +1481,11 @@ void Chi0::build_chi0_q_space_time(const LibrpaParallelRouting routing,
         const bool tetra_source_g = collective_tetrahedron_source_g_requested(comm_h);
         if (mf.get_n_spinor() == 1 && uses_libri_layout(routing))
         {
-            const bool env_allows_real =
-                broadcast_env_not_zero(comm_h, "LIBRPA_THERMAL_REAL_TENSOR") &&
-                broadcast_env_not_zero(comm_h, "LIBRPA_THERMAL_KMS_FOLD");
+            const bool real_tensor_allowed =
+                broadcast_dev_option(comm_h, global::dev_opts.thermal_real_tensor) &&
+                broadcast_dev_option(comm_h, global::dev_opts.thermal_kms_fold);
             const auto &fd = mf.get_fermi_dirac_reference();
-            if (env_allows_real && fd.enabled && std::isfinite(fd.kbt_ha) && fd.kbt_ha > 0.0 &&
+            if (real_tensor_allowed && fd.enabled && std::isfinite(fd.kbt_ha) && fd.kbt_ha > 0.0 &&
                 !this->is_mf_eigvec_k_distributed_ && this->band_selection_.empty() &&
                 !tetra_full_gw && !tetra_source_g && tfg.get_n_time_grids() > 0 &&
                 tfg.get_n_grids() > 0 && !pbc.Rlist.empty())
@@ -2239,8 +2186,7 @@ static void shrink_abfs_chi0(
     assert (abf_small.n_atoms == abf_large.n_atoms);
     int natom = abf_large.n_atoms;
 
-    const bool use_gamma_transform = use_gamma_shrink_transform_diagnostic_requested(
-        std::getenv("LIBRPA_USE_GAMMA_SHRINK_TRANSFORM_DIAG"));
+    const bool use_gamma_transform = global::dev_opts.use_gamma_shrink_transform_diag;
     const auto gamma_q = std::min_element(qlist.begin(), qlist.end(),
                                           [](const auto &lhs, const auto &rhs)
                                           {
@@ -2825,7 +2771,7 @@ void Chi0::build_chi0_q_space_time_LibRI_routing(const Cs_LRI &Cs,
     if (finite_temperature)
     {
         const bool allow_kms_fold =
-            broadcast_env_not_zero(comm_h, "LIBRPA_THERMAL_KMS_FOLD") &&
+            broadcast_dev_option(comm_h, global::dev_opts.thermal_kms_fold) &&
             this->band_selection_.empty();
         const auto &fd = mf.get_fermi_dirac_reference();
         if (allow_kms_fold && fd.enabled && std::isfinite(fd.kbt_ha) && fd.kbt_ha > 0.0)
@@ -3796,23 +3742,23 @@ void Chi0::run_direct_bandpair_chi0_diagnostic(
 {
     if (comm_h.nprocs != 1)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_DIAG currently requires one MPI rank");
+            "direct_chi0_bandpair_diag currently requires one MPI rank");
     if (is_mf_eigvec_k_distributed_)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_DIAG requires replicated eigenvectors");
+            "direct_chi0_bandpair_diag requires replicated eigenvectors");
     if (!Cs.use_libri || Cs.data_libri.empty())
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_DIAG requires LibRI LRI coefficients");
+            "direct_chi0_bandpair_diag requires LibRI LRI coefficients");
     if (mf.get_n_spins() != 1 || mf.get_n_spinor() != 1)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_DIAG currently supports one spin and one spinor");
+            "direct_chi0_bandpair_diag currently supports one spin and one spinor");
     if (mf.get_n_kpoints() != pbc.get_n_cells_bvk() ||
         static_cast<int>(pbc.kfrac_list.size()) != pbc.get_n_cells_bvk())
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_DIAG requires a full, unreduced BvK k mesh");
+            "direct_chi0_bandpair_diag requires a full, unreduced BvK k mesh");
     if (!mf.get_fermi_dirac_reference().enabled)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_DIAG requires finite-temperature FD occupations");
+            "direct_chi0_bandpair_diag requires finite-temperature FD occupations");
     if (atbasis_abf.n_atoms == 0 || atbasis_abf.get_atom_nb(0) == 0)
         throw LIBRPA_RUNTIME_ERROR("direct band-pair chi0 diagnostic found no auxiliary functions");
     if (abf_Cs.n_atoms != atbasis_abf.n_atoms)
@@ -3876,10 +3822,8 @@ void Chi0::run_direct_bandpair_chi0_diagnostic(
     const int n_bands = nbands_G < 0 ? mf.get_n_bands() : std::min(nbands_G, mf.get_n_bands());
     const int mu_atom = 0;
     const int mu_local = 0;
-    const bool export_vertex = direct_bandpair_vertex_export_requested(
-        std::getenv("LIBRPA_DIRECT_CHI0_BANDPAIR_VERTEX_EXPORT"));
-    const bool tetrahedron_diagnostic = direct_bandpair_tetrahedron_diagnostic_requested(
-        std::getenv("LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_DIAG"));
+    const bool export_vertex = global::dev_opts.direct_chi0_bandpair_vertex_export;
+    const bool tetrahedron_diagnostic = global::dev_opts.direct_chi0_bandpair_tetra_diag;
     const auto &reference = mf.get_fermi_dirac_reference();
     const double spin_scale = chi0_spacetime_spin_scale(mf.get_n_spinor(), mf.get_n_spins());
     const auto &frequencies = tfg.get_freq_nodes();
@@ -4085,49 +4029,49 @@ void Chi0::run_direct_bandpair_chi0_tetrahedron_reference(
 {
     if (comm_h.nprocs != 1)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE currently requires one MPI rank");
+            "direct_chi0_bandpair_tetra_reference currently requires one MPI rank");
     if (is_mf_eigvec_k_distributed_)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE requires replicated eigenvectors");
+            "direct_chi0_bandpair_tetra_reference requires replicated eigenvectors");
     if (!Cs.use_libri || Cs.data_libri.empty())
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE requires LibRI LRI coefficients");
+            "direct_chi0_bandpair_tetra_reference requires LibRI LRI coefficients");
     if (mf.get_n_spins() != 1 || mf.get_n_spinor() != 1)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE currently supports one spin and one "
+            "direct_chi0_bandpair_tetra_reference currently supports one spin and one "
             "spinor");
     if (sinvS.empty() && abf_Cs != atbasis_abf)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE found mismatched unshrunk auxiliary "
+            "direct_chi0_bandpair_tetra_reference found mismatched unshrunk auxiliary "
             "bases");
     if (!sinvS.empty() && abf_Cs.n_atoms != atbasis_abf.n_atoms)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE found mismatched auxiliary atom counts");
+            "direct_chi0_bandpair_tetra_reference found mismatched auxiliary atom counts");
     if (!mf.get_fermi_dirac_reference().enabled)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE requires finite-temperature FD "
+            "direct_chi0_bandpair_tetra_reference requires finite-temperature FD "
             "occupations");
     if (tfg.get_grid_type() != LIBRPA_TFGRID_FD_MATSUBARA)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE requires a finite-temperature Matsubara "
+            "direct_chi0_bandpair_tetra_reference requires a finite-temperature Matsubara "
             "grid");
 
     const std::size_t n_kpoints = static_cast<std::size_t>(mf.get_n_kpoints());
     if (n_kpoints == 0 || n_kpoints != pbc.kfrac_list.size() ||
         n_kpoints != static_cast<std::size_t>(pbc.get_n_cells_bvk()))
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE requires a complete BvK k mesh");
+            "direct_chi0_bandpair_tetra_reference requires a complete BvK k mesh");
     const auto qlist = active_qpoints();
     if (qlist.size() != n_kpoints)
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE requires the full unreduced q mesh");
+            "direct_chi0_bandpair_tetra_reference requires the full unreduced q mesh");
 
     const auto quadrature = build_periodic_tetrahedron_quadrature(pbc.period, pbc.kfrac_list);
     const auto &reference = mf.get_fermi_dirac_reference();
     const auto &frequencies = tfg.get_freq_nodes();
     if (frequencies.empty())
         throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE requires Matsubara frequencies");
+            "direct_chi0_bandpair_tetra_reference requires Matsubara frequencies");
     const int n_bands = nbands_G < 0 ? mf.get_n_bands() : std::min(nbands_G, mf.get_n_bands());
     const int n_aux = static_cast<int>(atbasis_abf.nb_total);
     const std::size_t n_band_pairs = static_cast<std::size_t>(n_bands) * n_bands;
@@ -4156,7 +4100,7 @@ void Chi0::run_direct_bandpair_chi0_tetrahedron_reference(
             }
             if (kplusq[ik] < 0)
                 throw LIBRPA_RUNTIME_ERROR(
-                    "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE could not map k+q");
+                    "direct_chi0_bandpair_tetra_reference could not map k+q");
         }
 
         const ComplexMatrix *q_transform = nullptr;
@@ -4165,7 +4109,7 @@ void Chi0::run_direct_bandpair_chi0_tetrahedron_reference(
             const auto transform_it = sinvS.find(q);
             if (transform_it == sinvS.end())
                 throw LIBRPA_RUNTIME_ERROR(
-                    "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE is missing the q shrink "
+                    "direct_chi0_bandpair_tetra_reference is missing the q shrink "
                     "transform");
             q_transform = &transform_it->second;
         }
@@ -4183,7 +4127,7 @@ void Chi0::run_direct_bandpair_chi0_tetrahedron_reference(
             const auto *wfc_kq = mf.find_wfc(0, 0, ikq);
             if (wfc_k == nullptr || wfc_kq == nullptr)
                 throw LIBRPA_RUNTIME_ERROR(
-                    "LIBRPA_DIRECT_CHI0_BANDPAIR_TETRA_REFERENCE is missing eigenvectors");
+                    "direct_chi0_bandpair_tetra_reference is missing eigenvectors");
 
             for (int mu_atom = 0; mu_atom != atbasis_abf.n_atoms; ++mu_atom)
                 for (int mu_local = 0; mu_local != atbasis_abf.get_atom_nb(mu_atom); ++mu_local)

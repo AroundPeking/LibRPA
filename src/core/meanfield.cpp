@@ -13,6 +13,7 @@
 
 #include "symmetry_context.h"
 #include "pbc.h"
+#include "../utils/dev_options.h"
 #include "../utils/constants.h"
 #include "../utils/error.h"
 #include "../utils/profiler.h"
@@ -200,48 +201,20 @@ TetrahedronGrid infer_tetrahedron_grid(
 }
 }  // namespace
 
-namespace
-{
-bool tetrahedron_env_requested(const char* name)
-{
-    const char* value = std::getenv(name);
-    if (value == nullptr || *value == '\0') return false;
-    if (std::string(value) != "enabled")
-        throw std::invalid_argument(std::string(name) + " must be unset or 'enabled'");
-    return true;
-}
-}  // namespace
-
 bool tetrahedron_full_gw_requested()
 {
-    return tetrahedron_env_requested("LIBRPA_TETRA_FULL_GW");
+    return global::dev_opts.tetra_full_gw;
 }
 
 bool tetrahedron_source_g_requested()
 {
-    return tetrahedron_full_gw_requested() ||
-           tetrahedron_env_requested("LIBRPA_TETRA_SOURCE_G");
+    return tetrahedron_full_gw_requested() || global::dev_opts.tetra_source_g;
 }
 
 Vector3_Order<int> tetrahedron_unfolded_image_factors()
 {
-    const char* value = std::getenv("LIBRPA_TETRA_IMAGE_FACTOR");
-    if (value == nullptr || *value == '\0') return {3, 3, 3};
-    int factor = 0;
-    try
-    {
-        std::size_t consumed = 0;
-        factor = std::stoi(value, &consumed);
-        if (consumed != std::string(value).size())
-            throw std::invalid_argument("trailing characters");
-    }
-    catch (const std::exception&)
-    {
-        throw std::invalid_argument(
-            "LIBRPA_TETRA_IMAGE_FACTOR must be a positive odd integer");
-    }
-    if (factor <= 0 || factor % 2 == 0)
-        throw std::invalid_argument("LIBRPA_TETRA_IMAGE_FACTOR must be a positive odd integer");
+    // Validity is checked when the input file is parsed.
+    const int factor = global::dev_opts.tetra_image_factor;
     return {factor, factor, factor};
 }
 

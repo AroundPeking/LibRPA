@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "../utils/dev_options.h"
 #include "../utils/constants.h"
 #include "epsilon.h"
 #include "meanfield.h"
@@ -189,7 +190,7 @@ SpatialBatch choose_spatial_batch(std::size_t nq, std::size_t nr, std::size_t nb
     }
 }
 
-bool collective_wc_env_flag(const MpiCommHandler& comm, bool (*query)(), const char* name)
+bool collective_wc_option_flag(const MpiCommHandler& comm, bool (*query)(), const char* name)
 {
     int val = 0;
     int err = 0;
@@ -216,25 +217,12 @@ bool collective_wc_env_flag(const MpiCommHandler& comm, bool (*query)(), const c
 
 bool tetra_q2r_requested()
 {
-    const char* value = std::getenv("LIBRPA_TETRA_Q2R_DIAG");
-    const char* full_value = std::getenv("LIBRPA_TETRA_FULL_GW");
-    const bool full_requested = full_value != nullptr && *full_value != '\0';
-    if (full_requested && std::string(full_value) != "enabled")
-        throw std::invalid_argument("LIBRPA_TETRA_FULL_GW must be unset or 'enabled'");
-    if ((value == nullptr || *value == '\0') && !full_requested) return false;
-    if (value != nullptr && *value != '\0' && std::string(value) != "enabled")
-        throw std::invalid_argument("LIBRPA_TETRA_Q2R_DIAG must be unset or 'enabled'");
-    return true;
+    return global::dev_opts.tetra_q2r_diag || global::dev_opts.tetra_full_gw;
 }
 
 bool tetra_gamma_cell_average_requested()
 {
-    const char* value = std::getenv("LIBRPA_TETRA_GAMMA_CELL_AVERAGE");
-    if (value == nullptr || *value == '\0') return false;
-    if (std::string(value) != "enabled")
-        throw std::invalid_argument(
-            "LIBRPA_TETRA_GAMMA_CELL_AVERAGE must be unset or 'enabled'");
-    return true;
+    return global::dev_opts.tetra_gamma_cell_average;
 }
 
 std::size_t find_gamma_q_index(const PeriodicBoundaryData& pbc)
@@ -389,10 +377,10 @@ std::map<double, std::map<Vector3_Order<int>, Matz>> thermal_Wc_freq_q_to_tau_R(
         throw std::invalid_argument("thermal Wc storage major must agree on every MPI rank");
 
     const bool use_tetra =
-        collective_wc_env_flag(comm_h, &tetra_q2r_requested, "LIBRPA_TETRA_Q2R_DIAG");
+        collective_wc_option_flag(comm_h, &tetra_q2r_requested, "tetra_q2r_diag");
     const bool isolate_gamma =
-        use_tetra && collective_wc_env_flag(comm_h, &tetra_gamma_cell_average_requested,
-                                            "LIBRPA_TETRA_GAMMA_CELL_AVERAGE");
+        use_tetra && collective_wc_option_flag(comm_h, &tetra_gamma_cell_average_requested,
+                                            "tetra_gamma_cell_average");
     std::map<double, std::map<Vector3_Order<int>, Matz>> result;
     try
     {
@@ -635,10 +623,10 @@ void thermal_Wc_freq_q_to_tau_R_stream_impl(
     }
 
     const bool use_tetra =
-        collective_wc_env_flag(comm_h, &tetra_q2r_requested, "LIBRPA_TETRA_Q2R_DIAG");
+        collective_wc_option_flag(comm_h, &tetra_q2r_requested, "tetra_q2r_diag");
     const bool isolate_gamma =
-        use_tetra && collective_wc_env_flag(comm_h, &tetra_gamma_cell_average_requested,
-                                            "LIBRPA_TETRA_GAMMA_CELL_AVERAGE");
+        use_tetra && collective_wc_option_flag(comm_h, &tetra_gamma_cell_average_requested,
+                                            "tetra_gamma_cell_average");
     using SpatialMap = std::map<Vector3_Order<int>, Matz>;
     std::map<double, SpatialMap> frequency_r;
     try

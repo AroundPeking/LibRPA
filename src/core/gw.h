@@ -35,12 +35,9 @@ struct ThermalSigcRspace
     double chemical_potential_ha = std::numeric_limits<double>::quiet_NaN();
 };
 
-bool disable_sigc_rspace_symmetry_diagnostic_requested(const char *value);
-bool should_use_sigc_rspace_symmetry(bool symmetry_available, bool band_space_complete,
-                                     const char *disable_value, const char *qmember_value);
+bool should_use_sigc_rspace_symmetry(bool symmetry_available, bool band_space_complete);
 bool should_enter_wc_rf_collective(bool output_wc_rf, bool local_frequency_available);
-bool direct_compressed_sigc_diagnostic_requested(const char *value);
-bool should_contract_sigc_in_compressed_abfs(bool use_shrink_abfs, const char *value);
+bool should_contract_sigc_in_compressed_abfs(bool use_shrink_abfs);
 
 class G0W0
 {

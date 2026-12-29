@@ -32,6 +32,7 @@
 #include "../io/global_io.h"
 #include "../math/complexmatrix.h"
 #include "../math/utils_matrix_m_mpi.h"
+#include "../utils/dev_options.h"
 #include "../utils/constants.h"
 #include "../utils/error.h"
 // #include "../utils/libri_utils.h"
@@ -802,7 +803,7 @@ void librpa_int::api::build_gw_sigma_for_task(
                 pds->basis_wfc.nb_total != pds->mf.get_n_aos())
                 unsupported("complete geometry and atom-local AO/auxiliary bases are required");
             if (opts.option_dielect_func == 4 ||
-                (!strict_2d && std::getenv("LIBRPA_DIRECT_COMPRESSED_SIGC_DIAG")))
+                (!strict_2d && global::dev_opts.direct_compressed_sigc_diag))
                 unsupported(
                     "use the 3D screened-matrix route without unsupported diagnostics");
             const bool thermal_gdla = opts.parallel_routing == LIBRPA_ROUTING_LIBGDLA;

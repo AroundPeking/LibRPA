@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "../utils/dev_options.h"
 #include "../api/dataset_helper.h"
 #include "../api/instance_manager.h"
 #include "../core/meanfield_mpi.h"
@@ -18,25 +19,12 @@ namespace
 using namespace librpa_int;
 using Z = std::complex<double>;
 
-struct ScopedEnvVar
+struct ScopedDevOption
 {
-    std::string key;
-    bool had_prev = false;
-    std::string prev;
-    ScopedEnvVar(const char *k, const char *v) : key(k)
-    {
-        if (const char *old = std::getenv(k))
-        {
-            had_prev = true;
-            prev = old;
-        }
-        setenv(k, v, 1);
-    }
-    ~ScopedEnvVar()
-    {
-        if (had_prev) setenv(key.c_str(), prev.c_str(), 1);
-        else unsetenv(key.c_str());
-    }
+    bool &field;
+    bool prev;
+    ScopedDevOption(bool &f, const bool value) : field(f), prev(f) { field = value; }
+    ~ScopedDevOption() { field = prev; }
 };
 
 std::vector<Z> run(bool device, int symmetry_flags, int nk, bool ibz_input = false,
@@ -419,8 +407,8 @@ int main(int argc, char **argv)
                 run(device, flags, 3, false, false, LIBRPA_ROUTING_LIBRI, broken_tr);
             std::vector<Z> ref_res;
             {
-                ScopedEnvVar g1("LIBRPA_THERMAL_REAL_TENSOR", "0");
-                ScopedEnvVar g2("LIBRPA_THERMAL_KMS_FOLD", "0");
+                ScopedDevOption g1(global::dev_opts.thermal_real_tensor, false);
+                ScopedDevOption g2(global::dev_opts.thermal_kms_fold, false);
                 ref_res = run(device, flags, 3, false, false, LIBRPA_ROUTING_LIBRI, broken_tr);
             }
             if (rank == 0)
@@ -442,11 +430,11 @@ int main(int argc, char **argv)
         {
             auto run_three_orbital = [&](bool force_complex_unfolded, bool *certified_real_out)
             {
-                std::optional<ScopedEnvVar> g1, g2;
+                std::optional<ScopedDevOption> g1, g2;
                 if (force_complex_unfolded)
                 {
-                    g1.emplace("LIBRPA_THERMAL_REAL_TENSOR", "0");
-                    g2.emplace("LIBRPA_THERMAL_KMS_FOLD", "0");
+                    g1.emplace(global::dev_opts.thermal_real_tensor, false);
+                    g2.emplace(global::dev_opts.thermal_kms_fold, false);
                 }
                 librpa::Handler h(MPI_COMM_WORLD);
                 const auto ds = api::get_dataset_instance(h);
@@ -567,8 +555,8 @@ int main(int argc, char **argv)
                                         const std::vector<double> &times,
                                         const std::vector<double> &weights, bool kms_on)
             {
-                ScopedEnvVar g1("LIBRPA_THERMAL_REAL_TENSOR", "0");
-                ScopedEnvVar g2("LIBRPA_THERMAL_KMS_FOLD", kms_on ? "1" : "0");
+                ScopedDevOption g1(global::dev_opts.thermal_real_tensor, false);
+                ScopedDevOption g2(global::dev_opts.thermal_kms_fold, kms_on);
                 librpa::Handler h(MPI_COMM_WORLD);
                 const auto ds = api::get_dataset_instance(h);
                 const double lattice[]{4, 0, 0, 0, 5, 0, 0, 0, 6};
@@ -797,14 +785,14 @@ int main(int argc, char **argv)
                           << cert_distorted << " cert_gamma_nonzero=" << cert_gamma_nonzero
                           << " cert_zero_tau=" << cert_zero_tau << '\n';
         }
-        // Rank-skewed LIBRPA_TETRA_SOURCE_G must fail collectively without hanging.
+        // Rank-skewed tetra_source_g must fail collectively without hanging.
         int nprocs = 1;
         MPI_Comm_size(MPI_COMM_WORLD, &nprocs);
         if (nprocs > 1)
         {
-            std::optional<ScopedEnvVar> skew_env;
-            if (rank == 0) skew_env.emplace("LIBRPA_TETRA_SOURCE_G", "enabled");
-            else skew_env.emplace("LIBRPA_TETRA_SOURCE_G", "");
+            std::optional<ScopedDevOption> skew_env;
+            if (rank == 0) skew_env.emplace(global::dev_opts.tetra_source_g, true);
+            else skew_env.emplace(global::dev_opts.tetra_source_g, false);
             MpiCommHandler world_h(MPI_COMM_WORLD, true);
             int caught = 0;
             try
@@ -826,7 +814,7 @@ int main(int argc, char **argv)
         {
             auto run_paired_restore = [&](bool use_sym, LibrpaParallelRouting routing)
             {
-                ScopedEnvVar g1("LIBRPA_THERMAL_REAL_TENSOR", "0");
+                ScopedDevOption g1(global::dev_opts.thermal_real_tensor, false);
                 librpa::Handler h(MPI_COMM_WORLD);
                 const auto ds = api::get_dataset_instance(h);
                 const double lattice[]{4, 0, 0, 0, 5, 0, 0, 0, 6};

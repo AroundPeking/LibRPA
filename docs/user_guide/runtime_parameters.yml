@@ -136,6 +136,11 @@ blocks:
       - driver.sternheimer_qweight
       - driver.use_rpa_gamma
       - driver.sternheimer_matrix_only
+      - api.use_sternheimer_chi0
+      - api.use_sternheimer_chi0_deweight
+      - api.use_sternheimer_chi0_additive
+      - api.sternheimer_chi0_deweight_threshold
+      - api.sternheimer_chi0_dir
 
   - heading: Common Settings
     fields:
@@ -265,7 +270,7 @@ blocks:
       - api.istate_ref_hedin_shift
       - api.sf_gf_omega_shift
       - api.sf_sigc_omega_shift
-      - api.use_gpu_replace_scalapack
+      - api.use_gpu
       - api.linear_algorithm
       - api.eigensolver_method
       - api.replace_w_head

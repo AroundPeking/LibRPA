@@ -21,6 +21,7 @@
 #include "../math/utils_matrix_mpi.h"
 #include "../math/vector3_order.h"
 #include "../mpi/global_mpi.h"
+#include "../utils/dev_options.h"
 #include "../utils/base_utility.h"
 #include "../utils/constants.h"
 #include "../utils/libri_utils.h"
@@ -707,12 +708,7 @@ void Exx::build_impl(const LibrpaParallelRouting routing,
     using SpinorExchange = gdla::contractions::PeriodicGW<cplxdb>;
     std::optional<SpinorExchange> exx_gdla_cplx;
     const bool gdla_periodic = gdla_periodic_grid(pbc);
-    const bool exx_use_gpu = [&]() {
-        if (!use_gpu) return false;
-        if (const char* env = std::getenv("LIBRPA_EXX_GPU"))
-            return std::string_view(env) != "0";
-        return true;
-    }();
+    const bool exx_use_gpu = use_gpu && global::dev_opts.exx_gpu;
     auto init_exx_gdla = [&](bool verbose) {
         exx_gdla.emplace();
         const auto naux = atbasis_abf.get_atom_nb_map<int>();

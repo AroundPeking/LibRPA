@@ -19,6 +19,35 @@ struct DevOptions
     // Experimental FP64 real/complex products; no public C/Fortran ABI field.
     bool use_mixed_type_ddla;
 
+    // Finite-temperature and tetrahedron prototype paths.
+    bool tetra_full_gw;
+    bool tetra_source_g;
+    bool tetra_q2r_diag;
+    bool tetra_gamma_cell_average;
+    //! Positive odd image factor of the tetrahedron unfolded k grid.
+    int tetra_image_factor;
+    bool thermal_real_tensor;
+    bool thermal_kms_fold;
+
+    // Diagnostic and A-B comparison paths, disabled by default.
+    bool direct_chi0_bandpair_diag;
+    bool direct_chi0_bandpair_vertex_export;
+    bool direct_chi0_bandpair_tetra_diag;
+    bool direct_chi0_bandpair_tetra_reference;
+    bool direct_compressed_sigc_diag;
+    bool disable_sigc_rspace_symmetry_diag;
+    bool strict2d_qmember_diag;
+    bool metal_2d_static_body_audit;
+    bool use_gamma_shrink_transform_diag;
+
+    // Prototype acceleration paths, enabled by default.
+    bool wing_gpu;
+    bool headwing_fast_full_bz;
+    bool exx_gpu;
+
+    //! Prototype coupling constant of finite-temperature AC-RPA, in [0, 1].
+    double rpa_lambda;
+
     DevOptions();
 };
 

@@ -26,6 +26,7 @@
 #include "../math/utils_matrix_m_mpi.h"
 #include "../math/utils_matrix_mpi.h"
 #include "../math/vector3_order.h"
+#include "../utils/dev_options.h"
 #include "../utils/base_utility.h"
 #include "../utils/constants.h"
 #include "../utils/libri_utils.h"
@@ -61,23 +62,6 @@ using std::map;
 using std::vector;
 
 namespace librpa_int {
-
-// Prototype-only coupling-constant control for finite-temperature AC-RPA.
-// The normal production path leaves this at lambda=1.
-double rpa_lambda_from_environment()
-{
-    const char *raw = std::getenv("LIBRPA_RPA_LAMBDA");
-    if (raw == nullptr || raw[0] == '\0') return 1.0;
-
-    char *end = nullptr;
-    const double value = std::strtod(raw, &end);
-    if (end == raw || *end != '\0' || !std::isfinite(value) || value < 0.0 || value > 1.0)
-    {
-        throw LIBRPA_RUNTIME_ERROR(
-            "LIBRPA_RPA_LAMBDA must be a finite number in the interval [0, 1]");
-    }
-    return value;
-}
 
 Strict2dQshellRegion classify_strict_2d_qshell(const double q_norm, const double first_q_norm)
 {
@@ -122,7 +106,7 @@ Strict2dWcBlock strict_2d_first_shell_wc_block_diagnostic(const char *value)
     if (mode == "wing") return Strict2dWcBlock::wing;
     if (mode == "body") return Strict2dWcBlock::body;
     throw std::invalid_argument(
-        "LIBRPA_STRICT2D_FIRST_SHELL_WC_BLOCK_DIAG must be head, wing, or body");
+        "strict 2D Wc block diagnostic must be head, wing, or body");
 }
 
 bool strict_2d_wc_block_keeps(const Strict2dWcBlock block, const int row, const int column,
@@ -170,7 +154,7 @@ bool strict_2d_alpha_wc_diagnostic_requested(const char *value)
     if (value == nullptr || value[0] == '\0') return false;
     if (std::string(value) == "0.25") return true;
     throw std::invalid_argument(
-        "LIBRPA_STRICT2D_ALPHA_WC_DIAG only accepts the fixed reference 0.25");
+        "strict 2D alpha Wc diagnostic only accepts the fixed reference 0.25");
 }
 
 bool strict_2d_first_shell_analytic_wc_diagnostic_requested(const char *value)
@@ -178,7 +162,7 @@ bool strict_2d_first_shell_analytic_wc_diagnostic_requested(const char *value)
     if (value == nullptr || value[0] == '\0') return false;
     if (std::string(value) == "enabled") return true;
     throw std::invalid_argument(
-        "LIBRPA_STRICT2D_FIRST_SHELL_ANALYTIC_WC_DIAG only accepts enabled");
+        "strict 2D first-shell analytic Wc diagnostic only accepts enabled");
 }
 
 bool disable_chi0_qspace_symmetry_diagnostic_requested(const char *value)
@@ -186,7 +170,7 @@ bool disable_chi0_qspace_symmetry_diagnostic_requested(const char *value)
     if (value == nullptr || value[0] == '\0') return false;
     if (std::string(value) == "enabled") return true;
     throw std::invalid_argument(
-        "LIBRPA_DISABLE_CHI0_QSPACE_SYMMETRY_DIAG only accepts enabled");
+        "disable chi0 q-space symmetry diagnostic only accepts enabled");
 }
 
 bool strict_2d_should_dump_finite_q_matrix(const int iq, const int ifreq,
@@ -1984,7 +1968,7 @@ CorrEnergy compute_RPA_correlation(LibrpaParallelRouting routing, const Chi0 &ch
     CorrEnergy corr;
     const auto &comm_h = chi0.comm_h;
     if (comm_h.myid == 0) lib_printf("Calculating EcRPA without BLACS/ScaLAPACK\n");
-    const double rpa_lambda = rpa_lambda_from_environment();
+    const double rpa_lambda = global::dev_opts.rpa_lambda;
     if (comm_h.myid == 0 && rpa_lambda != 1.0)
         lib_printf("Prototype RPA coupling scale lambda = %.16g\n", rpa_lambda);
     // lib_printf("Begin cal cRPA , pid:  %d\n", comm_h.myid);

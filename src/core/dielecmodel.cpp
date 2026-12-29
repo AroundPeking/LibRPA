@@ -30,6 +30,7 @@
 #include "../math/vec.h"
 #include "../mpi/base_blacs.h"
 #include "../utils/constants.h"
+#include "../utils/dev_options.h"
 #include "../utils/error.h"
 #include "../utils/libri_utils.h"
 #include "../utils/profiler.h"
@@ -53,26 +54,10 @@ namespace librpa_int
 
 namespace
 {
-bool wing_gpu_enabled_by_env()
+// Keep every rank on the same development option even if it was set only on rank 0.
+bool wing_fast_path_enabled_by_option(const MpiCommHandler &comm_h)
 {
-    const char *val = std::getenv("LIBRPA_WING_GPU");
-    if (!val || val[0] == '\0') return true;
-    if (std::strcmp(val, "0") == 0 || std::strcmp(val, "false") == 0 ||
-        std::strcmp(val, "FALSE") == 0 || std::strcmp(val, "off") == 0 ||
-        std::strcmp(val, "OFF") == 0 || std::strcmp(val, "no") == 0 ||
-        std::strcmp(val, "NO") == 0)
-        return false;
-    return true;
-}
-
-bool wing_fast_path_enabled_by_env(const MpiCommHandler &comm_h)
-{
-    int enabled = 1;
-    if (comm_h.is_root())
-    {
-        const char *val = std::getenv("LIBRPA_HEADWING_FAST_FULL_BZ");
-        if (val && std::strcmp(val, "0") == 0) enabled = 0;
-    }
+    int enabled = global::dev_opts.headwing_fast_full_bz ? 1 : 0;
     MPI_Bcast(&enabled, 1, MPI_INT, 0, comm_h.comm);
     return enabled != 0;
 }
@@ -153,7 +138,7 @@ public:
     static std::unique_ptr<WingDeviceContraction> create(const BlacsCtxtHandler &grid,
                                                          int n_states, int n_basis, int n_wa)
     {
-        if (!wing_gpu_enabled_by_env()) return {};
+        if (!global::dev_opts.wing_gpu) return {};
         if (n_states <= 0 || n_basis <= 0 || n_wa <= 0) return {};
         auto h = grid.ddla_handle;
         if (!h || ddla::ddlaGetBackend(h) != ddla::DdlaBackend::GPU) return {};
@@ -291,14 +276,6 @@ class HeadwingDegenerateGroups
     std::vector<int> group_for_band_;
     std::vector<double> group_energy_;
 };
-
-bool metallic_static_2d_body_audit_requested(const char *value)
-{
-    if (value == nullptr || value[0] == '\0') return false;
-    if (std::string(value) == "enabled") return true;
-    throw std::invalid_argument(
-        "LIBRPA_METAL_2D_STATIC_BODY_AUDIT accepts only the explicit value 'enabled'");
-}
 
 std::size_t checked_static_body_audit_vertex_count(const int n_spin, const int n_kpoints,
                                                    const int n_auxiliary, const int n_states)
@@ -3367,9 +3344,7 @@ void diele_func::cal_wing(const Cs_LRI &Cs_data, double coulomb_eigen_threshold,
     const bool can_sym =
         can_try_sym && librpa_int::can_restore_symmetry_kstar_meanfield(
                            *symmetry_context_, wfc_layouts, meanfield_df, kfrac_band, atom_nw);
-    if (metallic_static_2d_body_audit_requested(
-            std::getenv("LIBRPA_METAL_2D_STATIC_BODY_AUDIT")) &&
-        can_sym)
+    if (global::dev_opts.metal_2d_static_body_audit && can_sym)
     {
         throw std::runtime_error(
             "static 2D body audit currently requires an explicit full-BZ head/wing path");
@@ -3432,8 +3407,7 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
     const auto kpoints_local = headwing_local_kpoints(nk, use_kblacs ? kblacs_ctxt_ : nullptr);
     const auto &fd_reference = meanfield_df.get_fermi_dirac_reference();
     const double full_bz_kpoint_weight = 1.0 / static_cast<double>(nk);
-    const bool static_body_audit =
-        metallic_static_2d_body_audit_requested(std::getenv("LIBRPA_METAL_2D_STATIC_BODY_AUDIT"));
+    const bool static_body_audit = global::dev_opts.metal_2d_static_body_audit;
     std::vector<std::complex<double>> static_body_vertices;
     if (static_body_audit)
     {
@@ -3444,7 +3418,7 @@ void diele_func::cal_wing_full_bz(const Cs_LRI &Cs_data, double coulomb_eigen_th
     }
 
     const bool allow_fast_full_bz =
-        !use_kblacs && !debug && !static_body_audit && wing_fast_path_enabled_by_env(comm_h);
+        !use_kblacs && !debug && !static_body_audit && wing_fast_path_enabled_by_option(comm_h);
     if (allow_fast_full_bz)
     {
         // Fast exact contraction path for undistributed (!use_kblacs) full-BZ wing:
@@ -4033,7 +4007,7 @@ void diele_func::cal_wing_symmetric(const Cs_LRI &Cs_data, double coulomb_eigen_
 
     const auto &fd_reference = meanfield_df.get_fermi_dirac_reference();
     const bool allow_fast_symmetric =
-        !use_kblacs && !debug && wing_fast_path_enabled_by_env(comm_h);
+        !use_kblacs && !debug && wing_fast_path_enabled_by_option(comm_h);
     if (allow_fast_symmetric)
     {
         // Fast exact contraction path for undistributed (!use_kblacs) symmetric wing:

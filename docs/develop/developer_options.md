@@ -62,3 +62,34 @@ imaginary-part diagnostic does not extend the supported input representation.
 The option selects mixed real/complex FP64 products in eligible cRPA
 pair-density contractions. The CPU-handle path keeps the real coefficients
 in native storage. Wc selects its scalar type independently.
+
+## Prototype and diagnostic options
+
+The switches below are read from the standalone driver's input and stored in
+`DevOptions`. They are not environment variables. Diagnostic and A-B
+comparison paths default to off; production acceleration paths default to on.
+Every rank parses the same input file, and the collective tetrahedron/Wc paths
+additionally check that all ranks agree before MPI communication.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `tetra_full_gw` | `false` | Unfolded tetrahedron real-space grid for finite-temperature GW. |
+| `tetra_source_g` | `false` | Tetrahedron source-G transform; implied by `tetra_full_gw`. |
+| `tetra_q2r_diag` | `false` | Tetrahedron q-to-R quadrature; implied by `tetra_full_gw`. |
+| `tetra_gamma_cell_average` | `false` | Gamma-cell average instead of a nodal vertex (requires `tetra_q2r_diag`). |
+| `tetra_image_factor` | `3` | Positive odd image factor of the unfolded k grid; invalid values are rejected at input parsing. |
+| `thermal_real_tensor` | `true` | Certification and use of a strictly real finite-temperature G(R, tau). |
+| `thermal_kms_fold` | `true` | KMS time-mirror folding and the real-tensor chi0 fast path. |
+| `rpa_lambda` | `1.0` | Prototype coupling constant of finite-temperature AC-RPA; must be finite and in [0, 1]. |
+| `wing_gpu` | `true` | Batched device contraction for head/wing paths. |
+| `headwing_fast_full_bz` | `true` | Fast exact full-BZ head/wing contraction. |
+| `exx_gpu` | `true` | Device execution of the LibGDLA EXX contraction. |
+| `direct_chi0_bandpair_diag` | `false` | Direct band-pair chi0 diagnostic. |
+| `direct_chi0_bandpair_vertex_export` | `false` | Export the direct band-pair vertex. |
+| `direct_chi0_bandpair_tetra_diag` | `false` | Tetrahedron quadrature inside the direct band-pair diagnostic. |
+| `direct_chi0_bandpair_tetra_reference` | `false` | Replace chi0 with the independent tetrahedron band-pair reference. |
+| `direct_compressed_sigc_diag` | `false` | Contract Sigma_c in compressed ABFs (requires `use_shrink_abfs`). |
+| `disable_sigc_rspace_symmetry_diag` | `false` | Disable real-space Sigma_c symmetry for A-B comparison. |
+| `strict2d_qmember_diag` | `false` | Single-q-member A-B comparison for strict 2D Sigma_c. |
+| `metal_2d_static_body_audit` | `false` | Static 2D body vertex audit (requires finite-temperature occupations). |
+| `use_gamma_shrink_transform_diag` | `false` | Gamma shrink-transform A-B comparison. |

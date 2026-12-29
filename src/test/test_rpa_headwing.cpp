@@ -20,6 +20,7 @@
 #endif
 
 #include "librpa.h"
+#include "../utils/dev_options.h"
 #include "../api/instance_manager.h"
 #include "../core/chi0.h"
 #include "../core/coulmat.h"
@@ -7077,25 +7078,17 @@ void test_metallic_static_intraband_wing_satisfies_cauchy_schwarz(const BlacsCtx
 void test_fast_wing_fd_and_symmetric_matches_reference(const BlacsCtxtHandler &blacs_h)
 {
 #ifdef LIBRPA_USE_LIBRI
-    struct ScopedFastWingEnv
+    struct ScopedFastWingOption
     {
-        bool had_prev = false;
-        std::string prev;
-        explicit ScopedFastWingEnv(const char *val)
+        bool prev;
+        explicit ScopedFastWingOption(const bool enabled)
+            : prev(librpa_int::global::dev_opts.headwing_fast_full_bz)
         {
-            if (const char *old = std::getenv("LIBRPA_HEADWING_FAST_FULL_BZ"))
-            {
-                had_prev = true;
-                prev = old;
-            }
-            setenv("LIBRPA_HEADWING_FAST_FULL_BZ", val, 1);
+            librpa_int::global::dev_opts.headwing_fast_full_bz = enabled;
         }
-        ~ScopedFastWingEnv()
+        ~ScopedFastWingOption()
         {
-            if (had_prev)
-                setenv("LIBRPA_HEADWING_FAST_FULL_BZ", prev.c_str(), 1);
-            else
-                unsetenv("LIBRPA_HEADWING_FAST_FULL_BZ");
+            librpa_int::global::dev_opts.headwing_fast_full_bz = prev;
         }
     };
 
@@ -7205,9 +7198,9 @@ void test_fast_wing_fd_and_symmetric_matches_reference(const BlacsCtxtHandler &b
             std::vector<Matz> dynamic_wing;
             std::vector<std::complex<double>> static_wing_mu;
         };
-        auto eval_fd_wing = [&](const char *env_val)
+        auto eval_fd_wing = [&](const bool fast_path)
         {
-            ScopedFastWingEnv guard(env_val);
+            ScopedFastWingOption guard(fast_path);
             diele_func df(mf, velocity, pbc.kfrac_list, basis_wfc, basis_abf, fd_freqs,
                           n_aos, n_bands, n_spin, n_abf, pbc,
                           librpa_int::global::mpi_comm_global_h, blacs_h);
@@ -7217,8 +7210,8 @@ void test_fast_wing_fd_and_symmetric_matches_reference(const BlacsCtxtHandler &b
             df.cal_wing(cs, 0.0, empty_vq);
             return FdWingResult{df.get_wing_auxiliary(), df.get_static_intraband_chi0v_wing_mu()};
         };
-        const auto ref = eval_fd_wing("0");
-        const auto fast = eval_fd_wing("1");
+        const auto ref = eval_fd_wing(false);
+        const auto fast = eval_fd_wing(true);
         require_condition(ref.dynamic_wing.size() == fd_freqs.size() &&
                               fast.dynamic_wing.size() == fd_freqs.size(),
                           "Unexpected finite-T wing_auxiliary frequency count");
@@ -7312,9 +7305,9 @@ void test_fast_wing_fd_and_symmetric_matches_reference(const BlacsCtxtHandler &b
         }
         const auto cs = make_cs(false);
         const std::vector<double> frequencies{0.1, 0.6, 1.5};
-        auto eval_masked = [&](const char *env_val)
+        auto eval_masked = [&](const bool fast_path)
         {
-            ScopedFastWingEnv guard(env_val);
+            ScopedFastWingOption guard(fast_path);
             diele_func df(mf, velocity, pbc3.kfrac_list, basis_wfc, basis_abf, frequencies,
                           n_aos, n_bands, 1, n_abf, pbc3,
                           librpa_int::global::mpi_comm_global_h, blacs_h);
@@ -7323,8 +7316,8 @@ void test_fast_wing_fd_and_symmetric_matches_reference(const BlacsCtxtHandler &b
             df.cal_wing(cs, 0.0, empty_vq);
             return df.get_wing_auxiliary();
         };
-        const auto w_ref = eval_masked("0");
-        const auto w_fast = eval_masked("1");
+        const auto w_ref = eval_masked(false);
+        const auto w_fast = eval_masked(true);
         double max_diff = 0.0, max_val = 0.0;
         for (std::size_t f = 0; f != frequencies.size(); ++f)
             for (int mu_i = 0; mu_i != n_abf; ++mu_i)
@@ -7463,9 +7456,9 @@ void test_fast_wing_fd_and_symmetric_matches_reference(const BlacsCtxtHandler &b
                 std::vector<Matz> dynamic_wing;
                 std::vector<std::complex<double>> static_wing_mu;
             };
-            auto eval_sym_fd = [&](const char *env_val)
+            auto eval_sym_fd = [&](const bool fast_path)
             {
-                ScopedFastWingEnv guard(env_val);
+                ScopedFastWingOption guard(fast_path);
                 diele_func df(ibz_mf, ibz_vel, ibz_pbc.kfrac_list, sym_wfc, sym_abf, sym_freqs,
                               2, 4, n_spin, 2, ibz_pbc,
                               librpa_int::global::mpi_comm_global_h, blacs_h);
@@ -7479,8 +7472,8 @@ void test_fast_wing_fd_and_symmetric_matches_reference(const BlacsCtxtHandler &b
                 df.cal_wing(sym_cs, 0.0, empty_vq);
                 return SymFdResult{df.get_wing_auxiliary(), df.get_static_intraband_chi0v_wing_mu()};
             };
-            const auto ref = eval_sym_fd("0");
-            const auto fast = eval_sym_fd("1");
+            const auto ref = eval_sym_fd(false);
+            const auto fast = eval_sym_fd(true);
             double max_diff = 0.0, max_val = 0.0;
             for (std::size_t f = 0; f != sym_freqs.size(); ++f)
                 for (int mu_i = 0; mu_i != 2; ++mu_i)

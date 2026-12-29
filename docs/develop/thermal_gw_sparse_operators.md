@@ -80,7 +80,7 @@ LibRI communication. Rank-local failures and differing on/off decisions fail
 collectively. The existing conservative complete-band guard is retained: a
 truncated response-band space disables the real-space filter. Identity-only
 contexts also use the unchanged full contraction. The existing
-`LIBRPA_DISABLE_SIGC_RSPACE_SYMMETRY_DIAG` diagnostic remains available.
+`disable_sigc_rspace_symmetry_diag` development option remains available.
 
 Per-time logs separate W setup, G setup, LibRI contraction, symmetry recovery
 and frequency accumulation. A model test reports full complex matrix errors;

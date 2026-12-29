@@ -13,6 +13,7 @@
 #include <valarray>
 #include <vector>
 
+#include "../utils/dev_options.h"
 #include "../core/epsilon.h"
 
 using namespace librpa_int;
@@ -839,9 +840,9 @@ void check_tetra_q2r_diagnostic(const MpiCommHandler& comm)
         wc[0.0].emplace(q, std::move(matrix));
     }
 
-    unsetenv("LIBRPA_TETRA_Q2R_DIAG");
+    global::dev_opts.tetra_q2r_diag = false;
     const auto uniform = thermal_Wc_freq_q_to_tau_R(comm, wc, pbc, transform);
-    setenv("LIBRPA_TETRA_Q2R_DIAG", "enabled", 1);
+    global::dev_opts.tetra_q2r_diag = true;
     const auto tetra = thermal_Wc_freq_q_to_tau_R(comm, wc, pbc, transform);
 
     const Vector3_Order<int> gamma_r{0, 0, 0};
@@ -866,9 +867,9 @@ void check_tetra_q2r_diagnostic(const MpiCommHandler& comm)
         matrix(0, 0) = q == Vector3_Order<double>{0.0, 0.0, 0.0} ? 1.0 : 0.0;
         gamma_cell_average[0.0].emplace(q, std::move(matrix));
     }
-    unsetenv("LIBRPA_TETRA_GAMMA_CELL_AVERAGE");
+    global::dev_opts.tetra_gamma_cell_average = false;
     const auto naive_gamma = thermal_Wc_freq_q_to_tau_R(comm, gamma_cell_average, pbc, transform);
-    setenv("LIBRPA_TETRA_GAMMA_CELL_AVERAGE", "enabled", 1);
+    global::dev_opts.tetra_gamma_cell_average = true;
     const auto corrected_gamma =
         thermal_Wc_freq_q_to_tau_R(comm, gamma_cell_average, pbc, transform);
     close(corrected_gamma.at(0.4).at(nonzero_r)(0, 0),
@@ -881,7 +882,7 @@ void check_tetra_q2r_diagnostic(const MpiCommHandler& comm)
                 1.0e-8,
             "Gamma-cell average was still treated as an ordinary tetrahedron vertex");
 
-    unsetenv("LIBRPA_TETRA_GAMMA_CELL_AVERAGE");
+    global::dev_opts.tetra_gamma_cell_average = false;
     auto streamed_input = wc;
     std::map<Vector3_Order<int>, Matz> streamed;
     thermal_Wc_freq_q_to_tau_R_stream(
@@ -893,8 +894,8 @@ void check_tetra_q2r_diagnostic(const MpiCommHandler& comm)
         });
     close(streamed.at(nonzero_r)(0, 0), tetra.at(0.4).at(nonzero_r)(0, 0));
     require(streamed_input.empty(), "tetra stream did not consume q-space samples");
-    unsetenv("LIBRPA_TETRA_Q2R_DIAG");
-    unsetenv("LIBRPA_TETRA_GAMMA_CELL_AVERAGE");
+    global::dev_opts.tetra_q2r_diag = false;
+    global::dev_opts.tetra_gamma_cell_average = false;
 }
 
 void check_tetra_q2r_matches_high_order_reference(const MpiCommHandler& comm)
@@ -917,12 +918,12 @@ void check_tetra_q2r_matches_high_order_reference(const MpiCommHandler& comm)
     }
     const auto expected = high_order_tetra_q_to_r_reference(pbc, nodal_values);
 
-    setenv("LIBRPA_TETRA_Q2R_DIAG", "enabled", 1);
-    unsetenv("LIBRPA_TETRA_GAMMA_CELL_AVERAGE");
+    global::dev_opts.tetra_q2r_diag = true;
+    global::dev_opts.tetra_gamma_cell_average = false;
     const auto tetra = thermal_Wc_freq_q_to_tau_R(comm, wc, pbc, transform);
     for (const auto& r : pbc.Rlist)
         close(tetra.at(0.4).at(r)(0, 0), expected.at(r) / transform.get_beta_ha_inv());
-    unsetenv("LIBRPA_TETRA_Q2R_DIAG");
+    global::dev_opts.tetra_q2r_diag = false;
 }
 
 void check_batch_boundaries(const MpiCommHandler& comm, MAJOR major, bool empty_owner = false)

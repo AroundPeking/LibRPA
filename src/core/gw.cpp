@@ -78,26 +78,11 @@ namespace librpa_int
 
 using std::vector;
 
-bool disable_sigc_rspace_symmetry_diagnostic_requested(const char *value)
+bool should_use_sigc_rspace_symmetry(const bool symmetry_available, const bool band_space_complete)
 {
-    if (value == nullptr || value[0] == '\0')
-    {
-        return false;
-    }
-    if (std::string(value) == "enabled")
-    {
-        return true;
-    }
-    throw std::invalid_argument(
-        "LIBRPA_DISABLE_SIGC_RSPACE_SYMMETRY_DIAG accepts only the explicit value 'enabled'");
-}
-
-bool should_use_sigc_rspace_symmetry(const bool symmetry_available, const bool band_space_complete,
-                                     const char *disable_value, const char *qmember_value)
-{
-    const bool single_q_member = qmember_value != nullptr && qmember_value[0] != '\0';
     return symmetry_available && band_space_complete &&
-           !disable_sigc_rspace_symmetry_diagnostic_requested(disable_value) && !single_q_member;
+           !global::dev_opts.disable_sigc_rspace_symmetry_diag &&
+           !global::dev_opts.strict2d_qmember_diag;
 }
 
 bool should_enter_wc_rf_collective(const bool output_wc_rf, const bool local_frequency_available)
@@ -106,19 +91,11 @@ bool should_enter_wc_rf_collective(const bool output_wc_rf, const bool local_fre
     return output_wc_rf;
 }
 
-bool direct_compressed_sigc_diagnostic_requested(const char *value)
+bool should_contract_sigc_in_compressed_abfs(const bool use_shrink_abfs)
 {
-    if (value == nullptr || value[0] == '\0') return false;
-    if (std::string(value) == "enabled") return true;
-    throw std::invalid_argument(
-        "LIBRPA_DIRECT_COMPRESSED_SIGC_DIAG accepts only the explicit value 'enabled'");
-}
-
-bool should_contract_sigc_in_compressed_abfs(const bool use_shrink_abfs, const char *value)
-{
-    const bool requested = direct_compressed_sigc_diagnostic_requested(value);
+    const bool requested = global::dev_opts.direct_compressed_sigc_diag;
     if (requested && !use_shrink_abfs)
-        throw std::invalid_argument("LIBRPA_DIRECT_COMPRESSED_SIGC_DIAG requires use_shrink_abfs");
+        throw std::invalid_argument("direct_compressed_sigc_diag requires use_shrink_abfs");
     return requested;
 }
 
@@ -2316,9 +2293,7 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                     "self-energy symmetry requires complete AO rotation metadata");
             const bool reduces = symmetry_context.count_irreducible_blocks() < n_full_blocks;
             use_rspace_symmetry = should_use_sigc_rspace_symmetry(
-                reduces, rspace_symmetry_has_complete_band_space(mf, -1),
-                std::getenv("LIBRPA_DISABLE_SIGC_RSPACE_SYMMETRY_DIAG"),
-                std::getenv("LIBRPA_STRICT2D_QMEMBER_DIAG"));
+                reduces, rspace_symmetry_has_complete_band_space(mf, -1));
             if (!use_rspace_symmetry) return;
             irreducible_sector = convert_symmetry_irreducible_sector_to_libri_gw(
                 symmetry_context.irreducible_sector, pbc.period_array);
@@ -2390,13 +2365,8 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
 
     // Certify collectively across all ranks whether scalar G(R, tau) is strictly real
     // for every tau in times via exact k/-k degenerate spectral-projector TR pairing.
-    // Broadcast the env toggle from rank 0 so rank-local overrides cannot diverge.
-    int allow_real_flag = 1;
-    if (comm_h.is_root())
-    {
-        const char *real_env = std::getenv("LIBRPA_THERMAL_REAL_TENSOR");
-        if (real_env && std::string_view(real_env) == "0") allow_real_flag = 0;
-    }
+    // Broadcast the development option from rank 0 so rank-local settings cannot diverge.
+    int allow_real_flag = global::dev_opts.thermal_real_tensor ? 1 : 0;
     MPI_Bcast(&allow_real_flag, 1, MPI_INT, 0, comm_h.comm);
     const bool allow_real_tensor = (allow_real_flag != 0);
     const bool gf_is_real =
