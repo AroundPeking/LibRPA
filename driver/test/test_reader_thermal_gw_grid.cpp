@@ -15,6 +15,7 @@
 #include "../../src/api/instance_manager.h"
 #include "../driver.h"
 #include "../inputfile.h"
+#include "../reader/read_data.h"
 #include "../reader_thermal_gw_grid.h"
 
 namespace
@@ -356,6 +357,22 @@ void check_rank_local_failure()
                 "rank-local loader failure was not coordinated");
     }
 }
+
+void check_subnormal_occupation_parser()
+{
+    using librpa::reader::parse_double_flush_subnormal;
+    require(parse_double_flush_subnormal("6.32e-315") == 0.0,
+            "subnormal FD tail should flush to 0.0");
+    require(parse_double_flush_subnormal("1e-324") == 0.0,
+            "underflowing FD tail should flush to 0.0");
+    require(parse_double_flush_subnormal("-2.5e-310") == 0.0,
+            "negative subnormal should flush to 0.0");
+    require(std::abs(parse_double_flush_subnormal("1.25e-5") - 1.25e-5) < 1e-18,
+            "normal double value should parse unchanged");
+    rejects([]() { (void)parse_double_flush_subnormal("1e400"); }, "overflow");
+    rejects([]() { (void)parse_double_flush_subnormal("1.0abc"); }, "Invalid");
+    rejects([]() { (void)parse_double_flush_subnormal("abc"); }, "Invalid");
+}
 }  // namespace
 
 int main(int argc, char **argv)
@@ -370,6 +387,7 @@ int main(int argc, char **argv)
         else
         {
             require(argc == 2, "supply the frozen GW fixture path");
+            check_subnormal_occupation_parser();
             check_reader();
             check_loader(argv[1]);
             check_input();

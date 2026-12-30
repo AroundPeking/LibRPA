@@ -7,6 +7,8 @@
 #include <utility>
 #include <vector>
 
+#include "../thermal_occupation.h"
+
 namespace librpa_int
 {
 namespace qsgw
@@ -82,6 +84,19 @@ void validate_kpoint_weights(const MeanField& meanfield,
 
 } // namespace
 
+void update_qsgw_band_occupations(MeanField& band, const MeanField& mesh)
+{
+    band.get_efermi() = mesh.get_efermi();
+    const auto& fd = mesh.get_fermi_dirac_reference();
+    if (!fd.enabled) return;
+    band.set_fermi_dirac_reference(fd);
+    for (int spin = 0; spin < band.get_n_spins(); ++spin)
+        for (int k = 0; k < band.get_n_kpoints(); ++k)
+            for (int b = 0; b < band.get_n_bands(); ++b)
+                band.get_weight()[spin](k, b) = normalized_fermi_dirac_band_weight(
+                    band.get_eigenvals()[spin](k, b), fd, band.get_n_kpoints());
+}
+
 double physical_electron_count(
     const MeanField& meanfield,
     const std::vector<double>& kpoint_weights,
@@ -155,11 +170,23 @@ OccupationResult update_qsgw_occupations(
             "QSGW occupation settings must not specify both temperature_kelvin and kbt_ha");
     }
     constexpr double kBoltzmannHaPerKelvin = 3.166811563455607e-6;
-    const double kbt_ha = settings.kbt_ha > 0.0
-                              ? settings.kbt_ha
-                              : (settings.temperature_kelvin > 0.0
-                                     ? settings.temperature_kelvin * kBoltzmannHaPerKelvin
-                                     : 0.0);
+    double kbt_ha = settings.kbt_ha > 0.0
+                        ? settings.kbt_ha
+                        : (settings.temperature_kelvin > 0.0
+                               ? settings.temperature_kelvin * kBoltzmannHaPerKelvin
+                               : 0.0);
+    // Both replicated and k-owner Hartree trials inherit the same temperature.
+    const auto& fd = reference_meanfield.get_fermi_dirac_reference();
+    if (fd.enabled)
+    {
+        if (!std::isfinite(fd.kbt_ha) || fd.kbt_ha <= 0.0 ||
+            (kbt_ha > 0.0 && std::abs(kbt_ha - fd.kbt_ha) > 1.0e-12 * fd.kbt_ha))
+            throw std::invalid_argument("QSGW occupation temperature differs from FD reference");
+        if (fd.max_occupation_per_band > 0.0 &&
+            fd.max_occupation_per_band != state_capacity_factor(reference_meanfield))
+            throw std::invalid_argument("QSGW FD state capacity differs from the spin layout");
+        kbt_ha = fd.kbt_ha;
+    }
     if (!std::isfinite(settings.degeneracy_tolerance_ha) ||
         !std::isfinite(settings.electron_tolerance) ||
         !(settings.degeneracy_tolerance_ha > 0.0) ||
@@ -241,24 +268,13 @@ OccupationResult update_qsgw_occupations(
     OccupationResult result;
     if (kbt_ha > 0.0)
     {
-        const auto fermi_dirac = [kbt_ha](const double energy, const double mu) -> double {
-            const double x = (energy - mu) / kbt_ha;
-            if (x >= 0.0)
-            {
-                if (x > 700.0) return 0.0;
-                const double emx = std::exp(-x);
-                return emx / (1.0 + emx);
-            }
-            if (x < -700.0) return 1.0;
-            return 1.0 / (1.0 + std::exp(x));
-        };
         const auto electron_sum = [&](const double mu) -> long double {
             long double sum = 0.0L;
             for (const State& state : states)
             {
                 if (state.capacity <= 0.0) continue;
                 sum += static_cast<long double>(state.capacity) *
-                       static_cast<long double>(fermi_dirac(state.energy, mu));
+                       static_cast<long double>(fermi_dirac_occupation(state.energy - mu, kbt_ha));
             }
             return sum;
         };
@@ -326,7 +342,8 @@ OccupationResult update_qsgw_occupations(
         constexpr double kPartialTol = 1.0e-4;
         for (const State& state : states)
         {
-            const double occ_frac = state.capacity > 0.0 ? fermi_dirac(state.energy, mu) : 0.0;
+            const double occ_frac =
+                state.capacity > 0.0 ? fermi_dirac_occupation(state.energy - mu, kbt_ha) : 0.0;
             const double occupation = occ_frac * state.capacity;
             updated_weights[state.spin](state.kpoint, state.band) = occupation;
             filled_electrons += static_cast<long double>(occupation);
@@ -495,9 +512,9 @@ OccupationResult update_qsgw_occupations(
 
     live_meanfield.get_weight() = std::move(updated_weights);
     live_meanfield.get_efermi() = result.chemical_potential;
-    if (live_meanfield.get_fermi_dirac_reference().enabled)
+    if (fd.enabled)
     {
-        auto fd_ref = live_meanfield.get_fermi_dirac_reference();
+        auto fd_ref = fd;
         fd_ref.chemical_potential_ha = result.chemical_potential;
         live_meanfield.set_fermi_dirac_reference(fd_ref);
     }

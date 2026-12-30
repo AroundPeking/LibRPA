@@ -1042,7 +1042,10 @@ void G0W0::set_thermal_sigc(ThermalSigcRspace result)
                 throw std::invalid_argument("requires a finite FD chemical potential");
             validate_fermi_dirac_chemical_potential(fd, result.chemical_potential_ha);
             validate_fermi_dirac_chemical_potential(fd, mf.get_efermi());
-            if (mf.get_n_spinor() != 1) throw std::invalid_argument("requires scalar spin");
+            const int n_spinor = mf.get_n_spinor();
+            if (n_spinor != 1 && !(n_spinor == 2 && mf.get_n_spins() == 1))
+                throw std::invalid_argument(
+                    "requires scalar spin or SOC (n_spins=1, n_spinor=2)");
             // Spatially reduced contractions have already restored full AO/R
             // blocks; the import and its ordinary distributed sum are unchanged.
             if (use_symmetry_context && pbc.klist.size() < pbc.klist_full.size() &&
@@ -1066,10 +1069,9 @@ void G0W0::set_thermal_sigc(ThermalSigcRspace result)
             }
             if (!has_positive)
                 throw std::invalid_argument("requires at least one positive fermionic sample");
-            for (const auto &[spin, samples] : result.blocks)
+            const auto validate_freq_blocks =
+                [&](const std::map<int, ap_p_map<std::map<Vector3_Order<int>, Matz>>> &samples)
             {
-                if (spin < 0 || spin >= mf.get_n_spins())
-                    throw std::invalid_argument("spin index is out of range");
                 for (const auto &[n, pairs] : samples)
                 {
                     if (signed_frequencies.count(n) == 0)
@@ -1096,19 +1098,52 @@ void G0W0::set_thermal_sigc(ThermalSigcRspace result)
                         }
                     }
                 }
+            };
+            if (n_spinor == 1)
+            {
+                if (!result.spinor_blocks.empty())
+                    throw std::invalid_argument(
+                        "scalar thermal Sigma must not contain spinor blocks");
+                for (const auto &[spin, samples] : result.blocks)
+                {
+                    if (spin < 0 || spin >= mf.get_n_spins())
+                        throw std::invalid_argument("spin index is out of range");
+                    validate_freq_blocks(samples);
+                }
+            }
+            else
+            {
+                if (!result.blocks.empty())
+                    throw std::invalid_argument("spinor thermal Sigma must use spinor_blocks");
+                for (const auto &[spin, bra_map] : result.spinor_blocks)
+                {
+                    if (spin < 0 || spin >= mf.get_n_spins())
+                        throw std::invalid_argument("spin index is out of range");
+                    for (const auto &[is1, ket_map] : bra_map)
+                    {
+                        if (is1 < 0 || is1 >= n_spinor)
+                            throw std::invalid_argument("spinor bra index is out of range");
+                        for (const auto &[is2, samples] : ket_map)
+                        {
+                            if (is2 < 0 || is2 >= n_spinor)
+                                throw std::invalid_argument("spinor ket index is out of range");
+                            validate_freq_blocks(samples);
+                        }
+                    }
+                }
             }
         });
 
     // Metadata must agree before rank-local sparse blocks enter projection collectives.
-    const int local_shape[]{mf.get_n_spins(), mf.get_n_aos(), as_int(atbasis_wfc.n_atoms),
-                            as_int(labels.size())};
-    int root_shape[4];
-    std::copy(local_shape, local_shape + 4, root_shape);
-    MPI_Bcast(root_shape, 4, MPI_INT, 0, comm_h.comm);
+    const int local_shape[]{mf.get_n_spins(), mf.get_n_spinor(), mf.get_n_aos(),
+                            as_int(atbasis_wfc.n_atoms), as_int(labels.size())};
+    int root_shape[5];
+    std::copy(local_shape, local_shape + 5, root_shape);
+    MPI_Bcast(root_shape, 5, MPI_INT, 0, comm_h.comm);
     collective_check(
         [&]
         {
-            if (!std::equal(local_shape, local_shape + 4, root_shape))
+            if (!std::equal(local_shape, local_shape + 5, root_shape))
                 throw std::invalid_argument("basis/spin/grid dimensions differ across ranks");
         });
     const double local_metadata[]{
@@ -1118,14 +1153,14 @@ void G0W0::set_thermal_sigc(ThermalSigcRspace result)
     std::copy(local_metadata, local_metadata + 5, root_metadata);
     MPI_Bcast(root_metadata, 5, MPI_DOUBLE, 0, comm_h.comm);
     auto root_labels = labels;
-    MPI_Bcast(root_labels.data(), root_shape[3], MPI_INT, 0, comm_h.comm);
+    MPI_Bcast(root_labels.data(), root_shape[4], MPI_INT, 0, comm_h.comm);
     auto root_frequencies = frequencies;
-    MPI_Bcast(root_frequencies.data(), root_shape[3], MPI_DOUBLE, 0, comm_h.comm);
+    MPI_Bcast(root_frequencies.data(), root_shape[4], MPI_DOUBLE, 0, comm_h.comm);
     std::vector<int> atom_sizes;
     for (std::size_t i = 0; i < atbasis_wfc.n_atoms; ++i)
         atom_sizes.push_back(as_int(atbasis_wfc.get_atom_nb(i)));
     auto root_atom_sizes = atom_sizes;
-    MPI_Bcast(root_atom_sizes.data(), root_shape[2], MPI_INT, 0, comm_h.comm);
+    MPI_Bcast(root_atom_sizes.data(), root_shape[3], MPI_INT, 0, comm_h.comm);
     collective_check(
         [&]
         {
@@ -1142,6 +1177,7 @@ void G0W0::set_thermal_sigc(ThermalSigcRspace result)
     collective_check(
         [&]
         {
+            const int n_spinor = mf.get_n_spinor();
             for (const auto &[n, omega] : signed_frequencies)
             {
                 if (n < 0) continue;
@@ -1149,19 +1185,45 @@ void G0W0::set_thermal_sigc(ThermalSigcRspace result)
                 positive_labels.push_back(n);
                 for (int spin = 0; spin < mf.get_n_spins(); ++spin)
                 {
-                    auto &destination = imported[spin][0][0][omega];
-                    const auto source_spin = result.blocks.find(spin);
-                    if (source_spin == result.blocks.end()) continue;
-                    const auto source_frequency = source_spin->second.find(n);
-                    if (source_frequency == source_spin->second.end()) continue;
-                    for (const auto &[ij, cells] : source_frequency->second)
-                        for (const auto &[r, block] : cells)
-                        {
-                            // LibRI projection wraps row-major buffers. Detach shared Matz data.
-                            auto copied = block.copy();
-                            copied.swap_to_row_major();
-                            destination[ij].emplace(r, std::move(copied));
-                        }
+                    if (n_spinor == 1)
+                    {
+                        auto &destination = imported[spin][0][0][omega];
+                        const auto source_spin = result.blocks.find(spin);
+                        if (source_spin == result.blocks.end()) continue;
+                        const auto source_frequency = source_spin->second.find(n);
+                        if (source_frequency == source_spin->second.end()) continue;
+                        for (const auto &[ij, cells] : source_frequency->second)
+                            for (const auto &[r, block] : cells)
+                            {
+                                // LibRI projection wraps row-major buffers. Detach shared Matz data.
+                                auto copied = block.copy();
+                                copied.swap_to_row_major();
+                                destination[ij].emplace(r, std::move(copied));
+                            }
+                    }
+                    else
+                    {
+                        const auto source_spin = result.spinor_blocks.find(spin);
+                        for (int is1 = 0; is1 < n_spinor; ++is1)
+                            for (int is2 = 0; is2 < n_spinor; ++is2)
+                            {
+                                auto &destination = imported[spin][is1][is2][omega];
+                                if (source_spin == result.spinor_blocks.end()) continue;
+                                const auto source_bra = source_spin->second.find(is1);
+                                if (source_bra == source_spin->second.end()) continue;
+                                const auto source_ket = source_bra->second.find(is2);
+                                if (source_ket == source_bra->second.end()) continue;
+                                const auto source_frequency = source_ket->second.find(n);
+                                if (source_frequency == source_ket->second.end()) continue;
+                                for (const auto &[ij, cells] : source_frequency->second)
+                                    for (const auto &[r, block] : cells)
+                                    {
+                                        auto copied = block.copy();
+                                        copied.swap_to_row_major();
+                                        destination[ij].emplace(r, std::move(copied));
+                                    }
+                            }
+                    }
                 }
             }
         });
@@ -1342,12 +1404,16 @@ void G0W0::read_thermal_sigc(const std::string &input_dir)
                                 "cannot open thermal SigC checkpoint file: " + filename);
 
                         const int fermionic_n = metadata.fermionic_indices[iomega];
+                        auto &target_blocks =
+                            (n_spinor == 2)
+                                ? result.spinor_blocks[ispin][ispinor_bra][ispinor_ket][fermionic_n]
+                                : result.blocks[ispin][fermionic_n];
                         if (indexed)
                         {
                             const double omega = result.fermionic_grid.get_frequencies_ha().at(iomega);
                             read_indexed_sigc(
                                 input, filename, atbasis_wfc, pbc, omega, nprocs_old,
-                                myid_old, run_id_old, result.blocks[ispin][fermionic_n]);
+                                myid_old, run_id_old, target_blocks);
                             continue;
                         }
                         size_t n_blocks = 0;
@@ -1376,7 +1442,7 @@ void G0W0::read_thermal_sigc(const std::string &input_dir)
                             read_exact(input, sigc.ptr(),
                                        static_cast<std::streamsize>(n_I * n_J * sizeof(cplxdb)),
                                        filename);
-                            const auto inserted = result.blocks[ispin][fermionic_n][{I, J}].emplace(
+                            const auto inserted = target_blocks[{I, J}].emplace(
                                 pbc.Rlist[dims[0]], std::move(sigc));
                             if (!inserted.second)
                                 throw LIBRPA_RUNTIME_ERROR(
@@ -1957,6 +2023,155 @@ static void build_gf_libri_kserial(
     global::profiler.stop("g0w0_build_gf_libri_kserial");
 }
 
+static void build_gf_libri_kserial_spinor_all4_multi(
+    const MeanField &mf,
+    const AtomicBasis &atbasis_wfc,
+    int ispin,
+    const PeriodicBoundaryData &pbc,
+    const SymmetryContext &symmetry_context,
+    const bool use_symmetry_context,
+    const vector<Vector3_Order<double>> &kfrac_list,
+    const std::vector<double> &taus,
+    const std::vector<std::pair<atpair_t, Vector3_Order<int>>> &IJRs,
+    std::vector<
+        std::array<std::map<int, std::map<std::pair<int, std::array<int, 3>>, RI::Tensor<cplxdb>>>, 4>>
+        &gf_by_tau,
+    std::optional<bool> *full_grid_restore_cache = nullptr)
+{
+    global::profiler.start("g0w0_build_gf_libri_kserial");
+    gf_by_tau.clear();
+    gf_by_tau.resize(taus.size());
+    if (taus.empty())
+    {
+        global::profiler.stop("g0w0_build_gf_libri_kserial");
+        return;
+    }
+    std::set<Vector3_Order<int>> Rs_local;
+    for (const auto &IJR : IJRs) Rs_local.insert(IJR.second);
+    const std::vector<Vector3_Order<int>> Rs_vec{Rs_local.cbegin(), Rs_local.cend()};
+    const auto atom_nw = atbasis_wfc.get_atom_nb_map();
+    const auto wfc_layouts = atbasis_wfc.has_l_shells()
+        ? atbasis_wfc.build_species_basis_layouts(symmetry_context.atom_to_type)
+        : std::vector<SpeciesBasisLayout>{};
+    const bool can_try_symmetry_kstar_restore =
+        use_symmetry_context && !wfc_layouts.empty() && !tetrahedron_source_g_requested();
+    const auto full_grid_kstar_representatives =
+        can_try_symmetry_kstar_restore
+            ? build_symmetry_full_grid_kstar_representative_indices(symmetry_context, kfrac_list)
+            : symmetry_kstar_representative_indices_t{};
+    bool restore_symmetry_kstars_from_full_grid = !full_grid_kstar_representatives.empty();
+    const bool restore_symmetry_kstars =
+        can_try_symmetry_kstar_restore && !restore_symmetry_kstars_from_full_grid &&
+        can_restore_symmetry_kstar_meanfield(symmetry_context, wfc_layouts, mf, kfrac_list, atom_nw);
+    auto member_kfrac_targets = restore_symmetry_kstars_from_full_grid
+        ? build_symmetry_full_grid_kstar_member_kfrac_targets(symmetry_context, kfrac_list)
+        : restore_symmetry_kstars
+        ? build_symmetry_kstar_member_kfrac_targets(symmetry_context, pbc)
+        : symmetry_kstar_member_kfrac_targets_t{};
+
+    if (restore_symmetry_kstars_from_full_grid && !Rs_vec.empty())
+    {
+        if (full_grid_restore_cache && full_grid_restore_cache->has_value())
+        {
+            restore_symmetry_kstars_from_full_grid = full_grid_restore_cache->value();
+            if (!restore_symmetry_kstars_from_full_grid) member_kfrac_targets.clear();
+        }
+        else
+        {
+            constexpr double restore_check_tol = 1e-6;
+            const std::vector<Vector3_Order<int>> R_check{Rs_vec.front()};
+            const auto restored_all = get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
+                symmetry_context, wfc_layouts, mf, ispin, kfrac_list, taus, R_check, atom_nw,
+                std::vector<bool>{}, &member_kfrac_targets, &full_grid_kstar_representatives);
+            bool ok = true;
+            for (int is1 = 0; is1 < 2 && ok; ++is1)
+                for (int is2 = 0; is2 < 2 && ok; ++is2)
+                {
+                    const auto direct_all =
+                        mf.get_gf_cplx_imagtimes_Rs(ispin, is1, is2, kfrac_list, taus, R_check);
+                    const std::size_t ch = static_cast<std::size_t>(is1 * 2 + is2);
+                    for (const double tau_c : taus)
+                    {
+                        const auto &rb = restored_all.at(tau_c).at(R_check.front());
+                        const std::array<const ComplexMatrix *, 4> rptrs{
+                            &rb.b00, &rb.b01, &rb.b10, &rb.b11};
+                        if ((*rptrs[ch] - direct_all.at(tau_c).at(R_check.front())).get_max_abs() >
+                            restore_check_tol)
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            if (!ok)
+            {
+                restore_symmetry_kstars_from_full_grid = false;
+                member_kfrac_targets.clear();
+            }
+            if (full_grid_restore_cache) *full_grid_restore_cache = ok;
+        }
+    }
+
+    auto pack_block = [&](std::size_t it_out, int ch, const ComplexMatrix &gf_global,
+                          const atpair_t &IJ, const Vector3_Order<int> &R) {
+        const auto I = IJ.first, J = IJ.second;
+        const auto n_I = atbasis_wfc.get_atom_nb(I), n_J = atbasis_wfc.get_atom_nb(J);
+        auto mat_ptr = std::make_shared<std::valarray<cplxdb>>(n_I * n_J);
+        for (size_t i = 0; i != n_I; ++i)
+        {
+            const auto gi = atbasis_wfc.get_global_index(I, i);
+            for (size_t j = 0; j != n_J; ++j)
+                (*mat_ptr)[i * n_J + j] = gf_global(gi, atbasis_wfc.get_global_index(J, j));
+        }
+        gf_by_tau[it_out][static_cast<std::size_t>(ch)][as_int(I)][{as_int(J), {R.x, R.y, R.z}}] =
+            RI::Tensor<cplxdb>({n_I, n_J}, mat_ptr);
+    };
+
+    if (restore_symmetry_kstars || restore_symmetry_kstars_from_full_grid)
+    {
+        auto gf_spinor = get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
+            symmetry_context, wfc_layouts, mf, ispin, kfrac_list, taus, Rs_vec, atom_nw,
+            std::vector<bool>{}, &member_kfrac_targets,
+            restore_symmetry_kstars_from_full_grid ? &full_grid_kstar_representatives : nullptr);
+        for (std::size_t it_out = 0; it_out < taus.size(); ++it_out)
+        {
+            const auto it_tau = gf_spinor.find(taus[it_out]);
+            if (it_tau == gf_spinor.end()) continue;
+            for (const auto &IJR : IJRs)
+            {
+                const auto it_R = it_tau->second.find(IJR.second);
+                if (it_R == it_tau->second.end()) continue;
+                const auto &blk = it_R->second;
+                pack_block(it_out, 0, blk.b00, IJR.first, IJR.second);
+                pack_block(it_out, 1, blk.b01, IJR.first, IJR.second);
+                pack_block(it_out, 2, blk.b10, IJR.first, IJR.second);
+                pack_block(it_out, 3, blk.b11, IJR.first, IJR.second);
+            }
+        }
+    }
+    else
+    {
+        for (int is1 = 0; is1 < 2; ++is1)
+            for (int is2 = 0; is2 < 2; ++is2)
+            {
+                const int ch = is1 * 2 + is2;
+                auto gf = mf.get_gf_cplx_imagtimes_Rs(ispin, is1, is2, kfrac_list, taus, Rs_vec);
+                for (std::size_t it_out = 0; it_out < taus.size(); ++it_out)
+                {
+                    const auto it_tau = gf.find(taus[it_out]);
+                    if (it_tau == gf.end()) continue;
+                    for (const auto &IJR : IJRs)
+                    {
+                        const auto it_R = it_tau->second.find(IJR.second);
+                        if (it_R == it_tau->second.end()) continue;
+                        pack_block(it_out, ch, it_R->second, IJR.first, IJR.second);
+                    }
+                }
+            }
+    }
+    global::profiler.stop("g0w0_build_gf_libri_kserial");
+}
+
 template <typename Tdata>
 static void build_gf_libri_kblacs_para(
     const MeanField &mf,
@@ -2196,8 +2411,12 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                 std::abs(transform.get_beta_ha_inv() * fd.kbt_ha - 1) > 1e-10)
                 throw std::invalid_argument("FD beta mismatch");
             validate_fermi_dirac_chemical_potential(fd, mf.get_efermi());
-            if (mf.get_n_spinor() != 1 || is_eigvec_k_distributed_)
-                throw std::invalid_argument("reference requires scalar spin and replicated SCF");
+            const int n_spinor = mf.get_n_spinor();
+            if ((n_spinor != 1 && !(n_spinor == 2 && mf.get_n_spins() == 1)) ||
+                is_eigvec_k_distributed_)
+                throw std::invalid_argument(
+                    "reference requires scalar or SOC (n_spins=1, n_spinor=2) spin and replicated "
+                    "SCF");
             const auto n_bvk_kpoints = static_cast<std::size_t>(pbc.get_n_cells_bvk());
             if (pbc.klist.empty() ||
                 pbc.klist.size() != static_cast<std::size_t>(mf.get_n_kpoints()) ||
@@ -2250,13 +2469,16 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                     throw std::invalid_argument("invalid SCF energy storage");
                 for (int k = 0; k < mf.get_n_kpoints(); ++k)
                 {
-                    const auto &wfc = mf.get_eigenvectors().at(spin).at(0).at(k);
-                    if (wfc.nr != mf.get_n_bands() || wfc.nc != mf.get_n_aos() ||
-                        std::size_t(wfc.size) != std::size_t(wfc.nr) * wfc.nc || !wfc.c)
-                        throw std::invalid_argument("invalid replicated SCF storage");
-                    for (int i = 0; i < wfc.size; ++i)
-                        if (!std::isfinite(wfc.c[i].real()) || !std::isfinite(wfc.c[i].imag()))
-                            throw std::invalid_argument("nonfinite SCF eigenvector");
+                    for (int ispinor = 0; ispinor < mf.get_n_spinor(); ++ispinor)
+                    {
+                        const auto &wfc = mf.get_eigenvectors().at(spin).at(ispinor).at(k);
+                        if (wfc.nr != mf.get_n_bands() || wfc.nc != mf.get_n_aos() ||
+                            std::size_t(wfc.size) != std::size_t(wfc.nr) * wfc.nc || !wfc.c)
+                            throw std::invalid_argument("invalid replicated SCF storage");
+                        for (int i = 0; i < wfc.size; ++i)
+                            if (!std::isfinite(wfc.c[i].real()) || !std::isfinite(wfc.c[i].imag()))
+                                throw std::invalid_argument("nonfinite SCF eigenvector");
+                    }
                     for (int band = 0; band < mf.get_n_bands(); ++band)
                         if (!std::isfinite(mf.get_eigenvals().at(spin)(k, band)))
                             throw std::invalid_argument("nonfinite SCF energy");
@@ -2290,6 +2512,7 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
             if (!symmetry_context.available || !atbasis_wfc.has_l_shells() ||
                 symmetry_context.rspace_operations.empty() ||
                 symmetry_context.rsh_rotations.empty() ||
+                (mf.get_n_spinor() == 2 && symmetry_context.spin_operations.empty()) ||
                 !symmetry_species_layouts_match_atom_counts(
                     atbasis_wfc.build_species_basis_layouts(symmetry_context.atom_to_type),
                     symmetry_context.atom_to_type, atbasis_wfc.get_atom_nb_map()))
@@ -2370,11 +2593,12 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
     // Certify collectively across all ranks whether scalar G(R, tau) is strictly real
     // for every tau in times via exact k/-k degenerate spectral-projector TR pairing.
     // Broadcast the development option from rank 0 so rank-local settings cannot diverge.
+    const int n_spinor = mf.get_n_spinor();
     int allow_real_flag = global::dev_opts.thermal_real_tensor ? 1 : 0;
     MPI_Bcast(&allow_real_flag, 1, MPI_INT, 0, comm_h.comm);
     const bool allow_real_tensor = (allow_real_flag != 0);
     const bool gf_is_real =
-        allow_real_tensor &&
+        allow_real_tensor && n_spinor == 1 &&
         thermal_gf_all_times_are_real(comm_h, mf, pbc, symmetry_context,
                                       this->use_symmetry_context, atbasis_wfc, pbc.kfrac_list,
                                       times);
@@ -2390,6 +2614,7 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
         this->use_symmetry_context && symmetry_allows_gf_reuse(mf, symmetry_context, pbc.kfrac_list);
     std::optional<bool> last_gdla_paired;
 #endif
+    std::optional<bool> full_grid_spinor_restore_cache;
     bool solver_initialized = false;
     bool use_real_gw = false;
     bool use_gdla_gw = false;
@@ -2475,6 +2700,60 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
         ws.clear();
         const double w_ready_time = MPI_Wtime();
 
+        const auto accumulate_channel =
+            [&](const std::size_t itau, const TMap &sigmas,
+                std::map<int, ap_p_map<std::map<Vector3_Order<int>, Matz>>> &dest_by_freq)
+        {
+            struct SigBlock
+            {
+                const Tdata *src;
+                std::size_t size;
+            };
+            std::vector<SigBlock> sig_blocks;
+            std::vector<cplxdb *> dst_ptrs;
+            for (const auto &[i, jrmap] : sigmas)
+                for (const auto &[jr, sigma] : jrmap)
+                {
+                    const int j = jr.first;
+                    const Vector3_Order<int> r{jr.second[0], jr.second[1], jr.second[2]};
+                    const auto ni = atbasis_wfc.get_atom_nb(i),
+                               nj = atbasis_wfc.get_atom_nb(j);
+                    sig_blocks.push_back({sigma.ptr(), ni * nj});
+                    for (std::size_t n = 0; n < n_labels; ++n)
+                    {
+                        auto &rmap = dest_by_freq[labels[n]][{i, j}];
+                        auto entry = rmap.find(r);
+                        if (entry == rmap.end())
+                            entry = rmap.emplace(r, Matz(ni, nj, MAJOR::ROW)).first;
+                        dst_ptrs.push_back(entry->second.ptr());
+                    }
+                }
+            // Upstream #131 fixes G^0(tau) = -<T_tau c(tau) c^dagger(0)>, which flips the
+            // sign of the Green's function feeding LibRI/LibGDLA. Apply the minus in Sigma^c = -G^0 W^c.
+            std::vector<cplxdb> pos_weights(n_labels);
+            for (std::size_t n = 0; n < n_labels; ++n) pos_weights[n] = -f(n, itau);
+            int nonfinite_found = 0;
+            const std::size_t n_blocks = sig_blocks.size();
+#pragma omp parallel for schedule(static) reduction(| : nonfinite_found)
+            for (std::size_t ib = 0; ib < n_blocks; ++ib)
+            {
+                const Tdata *src = sig_blocks[ib].src;
+                const std::size_t len = sig_blocks[ib].size;
+                for (std::size_t n = 0; n < n_labels; ++n)
+                {
+                    const cplxdb w = pos_weights[n];
+                    cplxdb *dst = dst_ptrs[ib * n_labels + n];
+                    for (std::size_t k = 0; k < len; ++k)
+                    {
+                        dst[k] += w * src[k];
+                        if (!std::isfinite(dst[k].real()) || !std::isfinite(dst[k].imag()))
+                            nonfinite_found = 1;
+                    }
+                }
+            }
+            if (nonfinite_found) throw std::overflow_error("nonfinite thermal Sigma");
+        };
+
         const auto finalize_sigma =
             [&](const std::size_t itau, const int spin, TMap &sigmas, const double w_setup_s,
                 const double g_setup_s, const double contract_s)
@@ -2495,67 +2774,14 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
                         sigmas = fold_tetrahedron_sigc_R(sigmas, pbc.period);
                     });
             const double restored_time = MPI_Wtime();
-            // Upstream #131 fixes G^0(tau) = -<T_tau c(tau) c^dagger(0)>, which flips the
-            // sign of the Green's function feeding LibRI. build_spacetime compensates with
-            // sigma_prefactor = -block_scale_factor_; the thermal spacetime path needs the
-            // same minus sign for Sigma^c = -G^0 W^c. F contains the full integral weight.
-            collective_check(
-                [&]
-                {
-                    struct SigBlock
-                    {
-                        const Tdata *src;
-                        std::size_t size;
-                    };
-                    std::vector<SigBlock> sig_blocks;
-                    std::vector<cplxdb *> dst_ptrs;
-                    for (const auto &[i, jrmap] : sigmas)
-                        for (const auto &[jr, sigma] : jrmap)
-                        {
-                            const int j = jr.first;
-                            const Vector3_Order<int> r{jr.second[0], jr.second[1], jr.second[2]};
-                            const auto ni = atbasis_wfc.get_atom_nb(i),
-                                       nj = atbasis_wfc.get_atom_nb(j);
-                            sig_blocks.push_back({sigma.ptr(), ni * nj});
-                            for (std::size_t n = 0; n < n_labels; ++n)
-                            {
-                                auto &rmap = result.blocks[spin][labels[n]][{i, j}];
-                                auto entry = rmap.find(r);
-                                if (entry == rmap.end())
-                                    entry = rmap.emplace(r, Matz(ni, nj, MAJOR::ROW)).first;
-                                dst_ptrs.push_back(entry->second.ptr());
-                            }
-                        }
-                    std::vector<cplxdb> pos_weights(n_labels);
-                    for (std::size_t n = 0; n < n_labels; ++n) pos_weights[n] = -f(n, itau);
-                    int nonfinite_found = 0;
-                    const std::size_t n_blocks = sig_blocks.size();
-#pragma omp parallel for schedule(static) reduction(| : nonfinite_found)
-                    for (std::size_t ib = 0; ib < n_blocks; ++ib)
-                    {
-                        const Tdata *src = sig_blocks[ib].src;
-                        const std::size_t len = sig_blocks[ib].size;
-                        for (std::size_t n = 0; n < n_labels; ++n)
-                        {
-                            const cplxdb w = pos_weights[n];
-                            cplxdb *dst = dst_ptrs[ib * n_labels + n];
-                            for (std::size_t k = 0; k < len; ++k)
-                            {
-                                dst[k] += w * src[k];
-                                if (!std::isfinite(dst[k].real()) ||
-                                    !std::isfinite(dst[k].imag()))
-                                    nonfinite_found = 1;
-                            }
-                        }
-                    }
-                    if (nonfinite_found) throw std::overflow_error("nonfinite thermal Sigma");
-                });
+            collective_check([&] { accumulate_channel(itau, sigmas, result.blocks[spin]); });
             if (comm_h.is_root())
                 global::lib_printf(
                     "Thermal Sigma tau %zu/%zu spin %d: W setup %.6fs G setup %.6fs "
-                    "LibRI contraction %.6fs symmetry restore %.6fs frequency accumulation "
+                    "%s contraction %.6fs symmetry restore %.6fs frequency accumulation "
                     "%.6fs\n",
-                    itau + 1, times.size(), spin, w_setup_s, g_setup_s, contract_s,
+                    itau + 1, times.size(), spin, w_setup_s, g_setup_s,
+                    is_gdla ? "LibGDLA" : "LibRI", contract_s,
                     restored_time - restore_start, MPI_Wtime() - restored_time);
             sigmas.clear();
         };
@@ -2563,7 +2789,7 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
 #ifdef LIBRPA_USE_LIBGDLA
         if constexpr (is_gdla)
         {
-            if (time_group.size() == 2)
+            if (n_spinor == 1 && time_group.size() == 2)
             {
                 const std::size_t itau0 = time_group[0];
                 const std::size_t itau1 = time_group[1];
@@ -2626,6 +2852,172 @@ ThermalSigcRspace G0W0::build_thermal_spacetime(
             }
         }
 #endif
+
+        if (n_spinor > 1)
+        {
+            if constexpr (std::is_same_v<Tdata, cplxdb>)
+            {
+                std::vector<double> group_taus;
+                group_taus.reserve(time_group.size());
+                for (const std::size_t idx : time_group) group_taus.push_back(times[idx]);
+
+                const auto finalize_soc_sigma =
+                    [&](const std::size_t itau, const int spin, gw_spinor_ztensor_maps_t &channels,
+                        const double w_setup_s, const double g_setup_s, const double contract_s,
+                        const double group_g_start)
+                {
+                    const double restore_start_time = MPI_Wtime();
+                    if (use_rspace_symmetry)
+                        collective_check(
+                            [&]
+                            {
+                                channels = restore_symmetry_spinor_ao_rspace_tensor_map_gw(
+                                    channels, symmetry_context,
+                                    symmetry_context.rspace_sector_stars, atbasis_wfc);
+                            });
+                    if (use_tetra_unfolded_grid)
+                        collective_check(
+                            [&]
+                            {
+                                for (auto &ch : channels)
+                                    ch = fold_tetrahedron_sigc_R(ch, pbc.period);
+                            });
+                    const double restored_time = MPI_Wtime();
+                    collective_check(
+                        [&]
+                        {
+                            for (int is1 = 0; is1 < n_spinor; ++is1)
+                                for (int is2 = 0; is2 < n_spinor; ++is2)
+                                    accumulate_channel(
+                                        itau, channels[static_cast<std::size_t>(is1 * 2 + is2)],
+                                        result.spinor_blocks[spin][is1][is2]);
+                        });
+                    if (comm_h.is_root())
+                        global::lib_printf(
+                            "Thermal SOC Sigma tau %zu/%zu spin %d: W setup %.6fs G setup %.6fs "
+                            "%s contraction %.6fs symmetry restore %.6fs frequency accumulation "
+                            "%.6fs (elapsed %.6fs)\n",
+                            itau + 1, times.size(), spin, w_setup_s, g_setup_s,
+                            is_gdla ? "LibGDLA" : "LibRI", contract_s,
+                            restored_time - restore_start_time, MPI_Wtime() - restored_time,
+                            MPI_Wtime() - group_g_start);
+                    for (auto &ch : channels) ch.clear();
+                };
+
+                for (int spin = 0; spin < mf.get_n_spins(); ++spin)
+                {
+                    const double g_start_time = MPI_Wtime();
+                    std::vector<std::array<TMap, 4>> gs_by_tau;
+                    collective_check(
+                        [&]
+                        {
+                            build_gf_libri_kserial_spinor_all4_multi(
+                                mf, atbasis_wfc, spin, pbc, symmetry_context,
+                                this->use_symmetry_context, pbc.kfrac_list, group_taus, ijrs,
+                                gs_by_tau, &full_grid_spinor_restore_cache);
+                        });
+                    const double g_build_s = MPI_Wtime() - g_start_time;
+
+#ifdef LIBRPA_USE_LIBGDLA
+                    if constexpr (is_gdla)
+                    {
+                        if (time_group.size() == 2)
+                        {
+                            const std::size_t itau0 = time_group[0];
+                            const std::size_t itau1 = time_group[1];
+                            const std::array<std::string, 2> names{"positive", "negative"};
+                            double g_set_total = g_build_s;
+                            double contract_total = 0.0;
+                            std::array<gw_spinor_ztensor_maps_t, 2> channels_pair;
+                            for (std::size_t ch_idx = 0; ch_idx < 4; ++ch_idx)
+                            {
+                                const double t0 = MPI_Wtime();
+                                set_gdla_signed_g(gw_solver, gs_by_tau[0][ch_idx],
+                                                  gs_by_tau[1][ch_idx], libri_threshold_G, names,
+                                                  0);
+                                gs_by_tau[0][ch_idx].clear();
+                                gs_by_tau[1][ch_idx].clear();
+                                const double t1 = MPI_Wtime();
+                                std::array<TMap, 2> sigma_pair;
+                                const bool paired =
+                                    try_gdla_paired_sigmas(gw_solver, names, sigma_pair, 0);
+                                if (paired)
+                                {
+                                    log_gdla_profile(gw_solver, spin + 1,
+                                                     static_cast<int>(itau0 + 1), "both", 0);
+                                }
+                                else
+                                {
+                                    for (std::size_t k = 0; k < 2; ++k)
+                                    {
+                                        gw_solver.cal_Sigmas({"", "", names[k]});
+                                        log_gdla_profile(gw_solver, spin + 1,
+                                                         static_cast<int>(time_group[k] + 1),
+                                                         names[k].c_str(), 0);
+                                        sigma_pair[k] = std::move(gw_solver.Sigmas);
+                                        gw_solver.Sigmas.clear();
+                                    }
+                                }
+                                const double t2 = MPI_Wtime();
+                                g_set_total += t1 - t0;
+                                contract_total += t2 - t1;
+                                if (comm_h.is_root() && paired != last_gdla_paired)
+                                {
+                                    printf_comm_root(
+                                        comm_h,
+                                        "Thermal SOC LibGDLA complex CWCG dispatch spin=%d "
+                                        "tau_pair=(%zu,%zu) paired_calls=%s\n",
+                                        spin + 1, itau0 + 1, itau1 + 1,
+                                        paired ? "paired" : "separate");
+                                    last_gdla_paired = paired;
+                                }
+                                for (const auto &nm : names) gw_solver.free_Gs(nm);
+                                channels_pair[0][ch_idx] = std::move(sigma_pair[0]);
+                                channels_pair[1][ch_idx] = std::move(sigma_pair[1]);
+                            }
+                            const double w_setup_s = (spin == 0) ? (w_ready_time - start_time) : 0.0;
+                            finalize_soc_sigma(itau0, spin, channels_pair[0], w_setup_s,
+                                               0.5 * g_set_total, 0.5 * contract_total,
+                                               g_start_time);
+                            finalize_soc_sigma(itau1, spin, channels_pair[1], 0.0,
+                                               0.5 * g_set_total, 0.5 * contract_total,
+                                               g_start_time);
+                            continue;
+                        }
+                    }
+#endif
+                    const double per_tau_g_build =
+                        g_build_s / static_cast<double>(std::max<std::size_t>(1, time_group.size()));
+                    for (std::size_t gi = 0; gi < time_group.size(); ++gi)
+                    {
+                        const std::size_t itau = time_group[gi];
+                        double g_total = per_tau_g_build;
+                        double contract_total = 0.0;
+                        gw_spinor_ztensor_maps_t channels;
+                        for (std::size_t ch_idx = 0; ch_idx < 4; ++ch_idx)
+                        {
+                            const double t0 = MPI_Wtime();
+                            gw_solver.set_Gs(gs_by_tau[gi][ch_idx], libri_threshold_G);
+                            gs_by_tau[gi][ch_idx].clear();
+                            const double t1 = MPI_Wtime();
+                            gw_solver.cal_Sigmas();
+                            const double t2 = MPI_Wtime();
+                            g_total += t1 - t0;
+                            contract_total += t2 - t1;
+                            channels[ch_idx] = std::move(gw_solver.Sigmas);
+                            gw_solver.free_Gs();
+                            gw_solver.Sigmas.clear();
+                        }
+                        const double w_setup_s =
+                            (gi == 0 && spin == 0) ? (w_ready_time - start_time) : 0.0;
+                        finalize_soc_sigma(itau, spin, channels, w_setup_s, g_total, contract_total,
+                                           g_start_time);
+                    }
+                }
+            }
+            gw_solver.free_Ws();
+            return;
+        }
 
         for (std::size_t gi = 0; gi < time_group.size(); ++gi)
         {

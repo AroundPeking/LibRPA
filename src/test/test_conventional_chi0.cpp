@@ -303,14 +303,17 @@ void test_minimax(int spins, int n_bands, bool immediate = false)
     f.compare();
 #ifdef LIBRPA_USE_LIBRI
     const Chi0QMap conventional = f.chi->take_chi0_q();
-    // Identity compression selects the immediate transform without changing
-    // the expected response. The two spins have different transition energies.
+    // Sign-flipped identity (-I) exercises the immediate-FFT shrink path
+    // (whereas +I bypasses shrink via the identity-sinvS fast path) while
+    // leaving (-I)^H chi0 (-I) = chi0 exact. The two spins have different
+    // transition energies.
     if (immediate)
         for (const Vector3_Order<double> &q : f.chi->active_qpoints())
         {
             ComplexMatrix &u = f.sinvS[q];
             u.create(3, 3);
-            u.set_as_identity_matrix();
+            u.zero_out();
+            for (int i = 0; i < 3; ++i) u(i, i) = {-1.0, 0.0};
         }
     f.method = LIBRPA_METHOD_AUTO;
     {

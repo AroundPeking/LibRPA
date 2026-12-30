@@ -253,8 +253,8 @@ void read_scf_occ_eigenvalues(const string &file_path, MeanField &mf, bool use_s
                                            std::to_string(iline) + ", file: " + file_path);
                 }
                 iline++;
-                wskb[is](k_index, i) = stod(ws) / n_kpoints;
-                eskb[is](k_index, i) = stod(es);
+                wskb[is](k_index, i) = parse_double_flush_subnormal(ws) / n_kpoints;
+                eskb[is](k_index, i) = parse_double_flush_subnormal(es);
             }
         }
     }
@@ -360,8 +360,8 @@ void read_scf_occ_eigenvalues(const string &file_path, MeanField &mf, bool use_s
                 if (k_index_target < 0) continue;
                 target_hits[librpa_int::as_size(is) * librpa_int::as_size(n_kpoints_target) +
                             librpa_int::as_size(k_index_target)] = 1;
-                wskb[is](k_index_target, ib) = stod(ws) / n_kpoints_target;
-                eskb[is](k_index_target, ib) = stod(es);
+                wskb[is](k_index_target, ib) = parse_double_flush_subnormal(ws) / n_kpoints_target;
+                eskb[is](k_index_target, ib) = parse_double_flush_subnormal(es);
             }
         }
     }

@@ -263,8 +263,10 @@ void read_scf_occ_eigenvalues(const string &file_path)
                                            to_string(iline) + ", file: " + file_path);
                 }
                 iline++;
-                wskb[is * n_kb + k_index * n_states + i] = stod(ws);
-                eskb[is * n_kb + k_index * n_states + i] = stod(es);
+                wskb[is * n_kb + k_index * n_states + i] =
+                    librpa::reader::parse_double_flush_subnormal(ws);
+                eskb[is * n_kb + k_index * n_states + i] =
+                    librpa::reader::parse_double_flush_subnormal(es);
                 // cout<<" i_band: "<<i<<"    eskb: "<<eskb[is](k_index, i)<<endl;
             }
         }

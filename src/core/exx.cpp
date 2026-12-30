@@ -961,18 +961,28 @@ void Exx::build_impl(const LibrpaParallelRouting routing,
         mutable_exx_coul_mat = &exx_coul_mat_restored;
     }
     const auto& exx_coul_mat = *exx_coul_mat_ptr;
+#ifdef LIBRPA_USE_LIBGDLA
+    const bool use_gdla_exx = static_cast<bool>(exx_gdla) || static_cast<bool>(exx_gdla_cplx);
+#else
+    const bool use_gdla_exx = false;
+#endif
     // Keep FT_Vq's explicit replication receipt distinct from local
     // irreducible-sector restoration: only a verified full-sector replica may
-    // skip LibRI's additive all-to-all communication.
+    // skip LibRI's additive all-to-all communication. LibGDLA's set_Ws always
+    // communicates additively across ranks, so replicated blocks must be
+    // partitioned when using LibGDLA.
     const bool skip_coulomb_comm =
-        routing != LIBRPA_ROUTING_RTAU && coul_mat_is_replicated && comm_h.nprocs > 1;
+        !use_gdla_exx && routing != LIBRPA_ROUTING_RTAU && coul_mat_is_replicated &&
+        comm_h.nprocs > 1;
     const bool partition_replicated_exx_coulomb =
-        routing != LIBRPA_ROUTING_RTAU && use_input_exx_coulomb_restore
-        && !coul_mat_is_replicated && comm_h.nprocs > 1;
+        routing != LIBRPA_ROUTING_RTAU &&
+        (use_input_exx_coulomb_restore || (use_gdla_exx && coul_mat_is_replicated)) &&
+        !skip_coulomb_comm && comm_h.nprocs > 1;
     if (skip_coulomb_comm)
         printf_comm_root(comm_h, "Using replicated EXX Coulomb blocks locally without LibRI redistribution\n");
     else if (partition_replicated_exx_coulomb)
-        printf_comm_root(comm_h, "Partitioning replicated EXX Coulomb blocks before additive LibRI communication\n");
+        printf_comm_root(comm_h, "Partitioning replicated EXX Coulomb blocks before additive %s communication\n",
+                         use_gdla_exx ? "LibGDLA" : "LibRI");
 
     std::map<int, std::map<std::pair<int,std::array<int,3>>, RI::Tensor<double>>> V_libri;
     std::map<int, std::map<std::pair<int,std::array<int,3>>, RI::Tensor<cplxdb>>> V_libri_cplx;

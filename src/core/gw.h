@@ -24,15 +24,19 @@ namespace librpa_int
 
 /** Internal thermal result, separate from legacy time/frequency grids.
  * Blocks are additive rank-local partial sums of ordered AO matrices, indexed
- * [spin][integer Matsubara label][pair][R]. The same block may have contributions on several
- * ranks; global matrices require MPI_SUM, not selection of one owner.
- * The scalar-spin builder is state-free; set_thermal_sigc imports its result.
+ * [spin][integer Matsubara label][pair][R] for scalar spin (n_spinor == 1) and
+ * [spin][ispinor_bra][ispinor_ket][integer Matsubara label][pair][R] in
+ * spinor_blocks for two-component SOC (n_spinor == 2). The same block may have
+ * contributions on several ranks; global matrices require MPI_SUM, not selection
+ * of one owner. The builder is state-free; set_thermal_sigc imports its result.
  */
 struct ThermalSigcRspace
 {
     ThermalFrequencyGrid fermionic_grid;
     std::map<int, std::map<int, ap_p_map<std::map<Vector3_Order<int>, Matz>>>> blocks;
     double chemical_potential_ha = std::numeric_limits<double>::quiet_NaN();
+    std::map<int, std::map<int, std::map<int, std::map<int, ap_p_map<std::map<Vector3_Order<int>, Matz>>>>>>
+        spinor_blocks = {};
 };
 
 bool should_use_sigc_rspace_symmetry(bool symmetry_available, bool band_space_complete);

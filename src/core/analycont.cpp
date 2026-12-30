@@ -606,35 +606,42 @@ AnalyContPade::get_derivative(const cplxdb &x) const
 
 namespace
 {
-bool solve_complex_lstsq_4(const std::vector<std::array<cplxdb, 4>> &rows,
-                           const std::vector<cplxdb> &rhs,
-                           std::array<cplxdb, 4> &sol)
+template <int N>
+bool solve_complex_lstsq(const std::vector<std::array<cplxdb, N>> &rows,
+                         const std::vector<cplxdb> &rhs,
+                         std::array<cplxdb, N> &sol,
+                         double pivot_tol)
 {
     const int m = static_cast<int>(rows.size());
-    constexpr int n = 4;
-    if (m < n) return false;
+    if (m < N) return false;
 
-    std::array<double, n> col_scale{};
-    for (int j = 0; j < n; ++j)
+    std::array<double, N> col_scale{};
+    for (int j = 0; j < N; ++j)
     {
+        double max_abs = 0.0;
+        for (int i = 0; i < m; ++i) max_abs = std::max(max_abs, std::abs(rows[i][j]));
+        if (!std::isfinite(max_abs) || max_abs <= std::numeric_limits<double>::min())
+            return false;
         double norm2 = 0.0;
-        for (int i = 0; i < m; ++i) norm2 += std::norm(rows[i][j]);
-        col_scale[j] = norm2 > 0.0 ? std::sqrt(norm2) : 1.0;
+        for (int i = 0; i < m; ++i) norm2 += std::norm(rows[i][j] / max_abs);
+        col_scale[j] = max_abs * std::sqrt(norm2);
+        if (!std::isfinite(col_scale[j]) || col_scale[j] <= std::numeric_limits<double>::min())
+            return false;
     }
 
-    std::vector<std::array<cplxdb, n>> R(m);
+    std::vector<std::array<cplxdb, N>> R(m);
     std::vector<cplxdb> b = rhs;
     for (int i = 0; i < m; ++i)
     {
-        for (int j = 0; j < n; ++j) R[i][j] = rows[i][j] / col_scale[j];
+        for (int j = 0; j < N; ++j) R[i][j] = rows[i][j] / col_scale[j];
     }
 
-    for (int k = 0; k < n; ++k)
+    for (int k = 0; k < N; ++k)
     {
         double norm2 = 0.0;
         for (int i = k; i < m; ++i) norm2 += std::norm(R[i][k]);
         const double norm = std::sqrt(norm2);
-        if (!std::isfinite(norm) || norm < 1.0e-30) return false;
+        if (!std::isfinite(norm) || norm < pivot_tol) return false;
 
         const cplxdb x0 = R[k][k];
         const double abs_x0 = std::abs(x0);
@@ -655,7 +662,7 @@ bool solve_complex_lstsq_4(const std::vector<std::array<cplxdb, 4>> &rows,
         R[k][k] = alpha;
         for (int i = k + 1; i < m; ++i) R[i][k] = {0.0, 0.0};
 
-        for (int j = k + 1; j < n; ++j)
+        for (int j = k + 1; j < N; ++j)
         {
             cplxdb dot{0.0, 0.0};
             for (int i = k; i < m; ++i) dot += std::conj(v[i - k]) * R[i][j];
@@ -666,16 +673,20 @@ bool solve_complex_lstsq_4(const std::vector<std::array<cplxdb, 4>> &rows,
         for (int i = k; i < m; ++i) b[i] -= beta * v[i - k] * dot_b;
     }
 
-    for (int i = n - 1; i >= 0; --i)
+    for (int i = N - 1; i >= 0; --i)
     {
         cplxdb sum = b[i];
-        for (int j = i + 1; j < n; ++j) sum -= R[i][j] * sol[j];
-        if (std::abs(R[i][i]) < 1.0e-28 || !finite_complex(R[i][i])) return false;
+        for (int j = i + 1; j < N; ++j) sum -= R[i][j] * sol[j];
+        if (std::abs(R[i][i]) < pivot_tol || !finite_complex(R[i][i])) return false;
         sol[i] = sum / R[i][i];
         if (!finite_complex(sol[i])) return false;
     }
 
-    for (int j = 0; j < n; ++j) sol[j] /= col_scale[j];
+    for (int j = 0; j < N; ++j)
+    {
+        sol[j] /= col_scale[j];
+        if (!finite_complex(sol[j])) return false;
+    }
     return true;
 }
 }  // namespace
@@ -697,22 +708,24 @@ AnalyContTwoPole::AnalyContTwoPole(const std::vector<cplxdb> &xs,
 
     double data_scale = 0.0;
     for (const auto &v : data) data_scale = std::max(data_scale, std::abs(v));
-    if (data_scale == 0.0)
+    if (data_scale <= std::numeric_limits<double>::min())
     {
         p0 = p1 = q1 = q2 = {0.0, 0.0};
         return;
     }
 
+    std::vector<cplxdb> f_hat(n_data);
     std::vector<double> wt(n_data);
     for (int i = 0; i < n_data; ++i)
     {
+        f_hat[i] = data[i] / data_scale;
         wt[i] = 1.0 / (1.0 + weight_scale * std::abs(xs[i].imag()));
     }
 
     std::vector<cplxdb> q_val(n_data, {1.0, 0.0});
     std::vector<std::array<cplxdb, 4>> rows(n_data);
     std::vector<cplxdb> rhs(n_data);
-    std::array<cplxdb, 4> best_sol{{data[0], {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}}};
+    std::array<cplxdb, 4> best_sol{{f_hat[0], {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}}};
     bool has_valid = false;
 
     const int iters = std::max(1, n_iter);
@@ -722,7 +735,7 @@ AnalyContTwoPole::AnalyContTwoPole(const std::vector<cplxdb> &xs,
         {
             const double scale = wt[i] / std::max(std::abs(q_val[i]), 1.0e-6);
             const cplxdb z = xs[i];
-            const cplxdb f = data[i];
+            const cplxdb f = f_hat[i];
             const cplxdb z2 = z * z;
             rows[i][0] = {scale, 0.0};
             rows[i][1] = scale * z;
@@ -731,7 +744,7 @@ AnalyContTwoPole::AnalyContTwoPole(const std::vector<cplxdb> &xs,
             rhs[i] = scale * f;
         }
         std::array<cplxdb, 4> sol{};
-        if (!solve_complex_lstsq_4(rows, rhs, sol)) break;
+        if (!solve_complex_lstsq<4>(rows, rhs, sol, 1.0e-14)) break;
         best_sol = sol;
         has_valid = true;
         for (int i = 0; i < n_data; ++i)
@@ -741,11 +754,55 @@ AnalyContTwoPole::AnalyContTwoPole(const std::vector<cplxdb> &xs,
         }
     }
 
+    // Exact 1-pole or constant channels have rank < 4 in the 2-pole basis;
+    // fall back to a 1-pole Sanathanan-Koerner fit and then a weighted constant.
     if (!has_valid)
-        throw AnalyContError("Two-pole Sanathanan-Koerner least-squares fit failed");
+    {
+        std::fill(q_val.begin(), q_val.end(), cplxdb{1.0, 0.0});
+        std::vector<std::array<cplxdb, 2>> rows_1p(n_data);
+        std::array<cplxdb, 2> best_1p{{f_hat[0], {0.0, 0.0}}};
+        bool has_1p = false;
+        for (int it = 0; it < iters; ++it)
+        {
+            for (int i = 0; i < n_data; ++i)
+            {
+                const double scale = wt[i] / std::max(std::abs(q_val[i]), 1.0e-6);
+                const cplxdb z = xs[i];
+                const cplxdb f = f_hat[i];
+                rows_1p[i][0] = {scale, 0.0};
+                rows_1p[i][1] = -scale * f * z;
+                rhs[i] = scale * f;
+            }
+            std::array<cplxdb, 2> sol{};
+            if (!solve_complex_lstsq<2>(rows_1p, rhs, sol, 1.0e-14)) break;
+            best_1p = sol;
+            has_1p = true;
+            for (int i = 0; i < n_data; ++i)
+                q_val[i] = cplxdb{1.0, 0.0} + sol[1] * xs[i];
+        }
+        if (has_1p)
+        {
+            best_sol = {best_1p[0], {0.0, 0.0}, best_1p[1], {0.0, 0.0}};
+            has_valid = true;
+        }
+        else
+        {
+            double wsum = 0.0;
+            cplxdb fsum{0.0, 0.0};
+            for (int i = 0; i < n_data; ++i)
+            {
+                const double w2 = wt[i] * wt[i];
+                wsum += w2;
+                fsum += w2 * f_hat[i];
+            }
+            best_sol = {wsum > 0.0 ? (fsum / wsum) : cplxdb{0.0, 0.0},
+                        {0.0, 0.0}, {0.0, 0.0}, {0.0, 0.0}};
+            has_valid = true;
+        }
+    }
 
-    p0 = best_sol[0];
-    p1 = best_sol[1];
+    p0 = data_scale * best_sol[0];
+    p1 = data_scale * best_sol[1];
     q1 = best_sol[2];
     q2 = best_sol[3];
 }
