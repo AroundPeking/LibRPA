@@ -27,6 +27,9 @@ struct OccupationResult
     bool metallic = false;
 };
 
+// The path borrows the mesh chemical potential and contributes no charge.
+void update_qsgw_band_occupations(MeanField& band, const MeanField& mesh);
+
 double physical_electron_count(
     const MeanField& meanfield,
     const std::vector<double>& kpoint_weights,

@@ -16,6 +16,7 @@
 #endif
 
 #include "symmetry_context.h"
+#include "sparse_symmetry_rotation.h"
 #include "pbc.h"
 #include "../utils/dev_options.h"
 #include "../utils/constants.h"
@@ -1295,39 +1296,34 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
         }
     }
 
-    // Precompute tau-independent orbital transforms and gauge phases once per star member
-    // when multiple imaginary times are requested and total cache fits within 64 MiB.
+    // Precompute sparse orbital transforms and gauge phases once per star member
+    // across all imaginary times (shared by all four spinor channels).
     struct SpinorMemberCache
     {
-        ComplexMatrix transform;
-        ComplexMatrix transform_dag;
+        SymmetrySpinOperation op;
+        SparseSymmetryRotation sparse;
         std::vector<std::complex<double>> gauge_phases;
-    };
-    constexpr std::size_t kSpinorTransformCacheBytes = 64ULL * 1024ULL * 1024ULL;
-    const bool cache_transforms =
-        imagtimes.size() > 1 && nao2 > 0 &&
-        n_m <= kSpinorTransformCacheBytes / (2 * nao2 * sizeof(std::complex<double>));
-    std::vector<SpinorMemberCache> member_cache(cache_transforms ? n_m : 0);
-    if (cache_transforms)
-    {
-        const auto nm_signed = static_cast<std::ptrdiff_t>(n_m);
-#pragma omp parallel for schedule(static) if (nm_signed > 1)
-        for (std::ptrdiff_t im_s = 0; im_s < nm_signed; ++im_s)
+        SpinorMemberCache(const SymmetrySpinOperation& op_in, const ComplexMatrix& transform_in,
+                          std::vector<std::complex<double>> gauge_in)
+            : op(op_in), sparse(transform_in), gauge_phases(std::move(gauge_in))
         {
-            const auto im = static_cast<std::size_t>(im_s);
-            const auto& fm = flat_members[im];
-            const auto& entry = restore_entries[fm.ientry];
-            const auto& member = entry.star->members[fm.imember];
-            auto& slot = member_cache[im];
-            slot.transform = build_symmetry_kspace_operator_transform_matrix(
-                ctx, wfc_layouts, member, atom_nw, entry.k_source, false, nullptr);
-            slot.transform_dag = transpose(slot.transform, true);
-            if (apply_gauge)
-            {
-                slot.gauge_phases = build_symmetry_kstar_member_target_gauge_phases(
-                    ctx, member, atom_nw.size(), &fm.k_bz_target);
-            }
         }
+    };
+    std::vector<SpinorMemberCache> member_cache;
+    member_cache.reserve(n_m);
+    for (std::size_t im = 0; im < n_m; ++im)
+    {
+        const auto& fm = flat_members[im];
+        const auto& entry = restore_entries[fm.ientry];
+        const auto& member = entry.star->members[fm.imember];
+        const ComplexMatrix transform = build_symmetry_kspace_operator_transform_matrix(
+            ctx, wfc_layouts, member, atom_nw, entry.k_source, false, nullptr);
+        member_cache.emplace_back(
+            resolve_symmetry_kstar_member_spin_operation(ctx, member),
+            transform,
+            apply_gauge ? build_symmetry_kstar_member_target_gauge_phases(
+                              ctx, member, atom_nw.size(), &fm.k_bz_target)
+                        : std::vector<std::complex<double>>{});
     }
 
     std::vector<SpinorBlocks4<ComplexMatrix>> gf_ibz_list(restore_entries.size());
@@ -1365,46 +1361,26 @@ get_symmetry_restored_gf_cplx_imagtimes_Rs_spinor(
             [&](const std::size_t im, std::complex<double>* dst)
             {
                 const auto& fm = flat_members[im];
-                const auto& entry = restore_entries[fm.ientry];
-                const auto& member = entry.star->members[fm.imember];
-                const auto& op = resolve_symmetry_kstar_member_spin_operation(ctx, member);
-                ComplexMatrix local_transform;
-                ComplexMatrix local_transform_dag;
-                const ComplexMatrix* transform_ptr = nullptr;
-                const ComplexMatrix* transform_dag_ptr = nullptr;
-                if (cache_transforms)
-                {
-                    transform_ptr = &member_cache[im].transform;
-                    transform_dag_ptr = &member_cache[im].transform_dag;
-                }
-                else
-                {
-                    local_transform = build_symmetry_kspace_operator_transform_matrix(
-                        ctx, wfc_layouts, member, atom_nw, entry.k_source, false, nullptr);
-                    local_transform_dag = transpose(local_transform, true);
-                    transform_ptr = &local_transform;
-                    transform_dag_ptr = &local_transform_dag;
-                }
-                const auto orbit = [transform_ptr, transform_dag_ptr](std::size_t spatial_id,
-                                                                      const ComplexMatrix& block) {
+                const auto& slot = member_cache[im];
+                std::vector<std::complex<double>> scratch(static_cast<std::size_t>(n_aos));
+                const auto orbit = [&slot, &scratch, n_aos](std::size_t spatial_id,
+                                                            const ComplexMatrix& block) {
                     (void)spatial_id;
-                    return (*transform_ptr) * block * (*transform_dag_ptr);
+                    ComplexMatrix result(n_aos, n_aos, false);
+                    for (int i = 0; i < n_aos; ++i)
+                    {
+                        slot.sparse.multiply_row(i, block.c, n_aos, scratch.data());
+                        for (int j = 0; j < n_aos; ++j)
+                            result(i, j) = slot.sparse.multiply_adjoint_column(scratch.data(), j);
+                    }
+                    return result;
                 };
                 auto gf_member = transform_spinor_bilinear(
-                    op, gf_ibz_list[fm.ientry], orbit, BilinearConvention::SourceToTarget_DXDdag);
+                    slot.op, gf_ibz_list[fm.ientry], orbit,
+                    BilinearConvention::SourceToTarget_DXDdag);
                 if (apply_gauge)
                 {
-                    if (cache_transforms)
-                    {
-                        apply_spinor_member_gauge_phases(
-                            gf_member, atom_nw, member_cache[im].gauge_phases);
-                    }
-                    else
-                    {
-                        const auto phases = build_symmetry_kstar_member_target_gauge_phases(
-                            ctx, member, atom_nw.size(), &fm.k_bz_target);
-                        apply_spinor_member_gauge_phases(gf_member, atom_nw, phases);
-                    }
+                    apply_spinor_member_gauge_phases(gf_member, atom_nw, slot.gauge_phases);
                 }
                 std::copy_n(gf_member.b00.c, nao2, dst);
                 std::copy_n(gf_member.b01.c, nao2, dst + nao2);

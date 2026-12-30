@@ -1,6 +1,8 @@
 #include "correlation_potential.h"
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -242,6 +244,25 @@ Matz build_qsgw_correlation_potential(
         source_matrices.push_back(&sigma_imaginary_axis.at(frequency));
     }
 
+    double active_matrix_scale = 0.0;
+    for (const Matz* matrix : source_matrices)
+    {
+        double max_abs = 0.0;
+        for (int i = 0; i < dimension; ++i)
+            for (int j = 0; j < dimension; ++j)
+                max_abs = std::max(max_abs, std::abs((*matrix)(i, j)));
+        if (max_abs > 0.0)
+        {
+            double norm2 = 0.0;
+            for (int i = 0; i < dimension; ++i)
+                for (int j = 0; j < dimension; ++j)
+                    norm2 += std::norm((*matrix)(i, j) / max_abs);
+            active_matrix_scale = std::max(active_matrix_scale, max_abs * std::sqrt(norm2));
+        }
+    }
+    const double offdiag_noise_floor =
+        64.0 * std::numeric_limits<double>::epsilon() * active_matrix_scale;
+
     Matz result(dimension, dimension, MAJOR::ROW);
     for (int row = 0; row < dimension; ++row)
     {
@@ -253,6 +274,16 @@ Matz build_qsgw_correlation_potential(
 
         for (int column = row + 1; column < dimension; ++column)
         {
+            double pair_scale = 0.0;
+            for (const Matz* matrix : source_matrices)
+                pair_scale = std::max({pair_scale, std::abs((*matrix)(row, column)),
+                                       std::abs((*matrix)(column, row))});
+            if (pair_scale <= offdiag_noise_floor)
+            {
+                result(row, column) = {0.0, 0.0};
+                result(column, row) = {0.0, 0.0};
+                continue;
+            }
             const double column_energy =
                 meanfield.get_eigenvals()[spin](kpoint, column) - fermi_energy;
             const double offdiag_offset =

@@ -813,7 +813,14 @@ void Task::run()
             mixing_beta);
     OccupationSettings occupation_settings;
     if (reference.get_fermi_dirac_reference().enabled)
+    {
+        const double expected_capacity =
+            2.0 / static_cast<double>(reference.get_n_spins() * reference.get_n_spinor());
+        if (reference.get_fermi_dirac_reference().max_occupation_per_band != expected_capacity)
+            throw LIBRPA_INVALID_ARGUMENT(
+                "Thermal QSGW Fermi-Dirac max_occupation_per_band does not match spin capacity");
         occupation_settings.kbt_ha = reference.get_fermi_dirac_reference().kbt_ha;
+    }
     const double electron_count = physical_electron_count(reference, dataset->pbc.weight_k);
     const OccupationResult initial_occupations =
         analyze_qsgw_occupations(reference, dataset->pbc.weight_k, electron_count,
@@ -840,9 +847,7 @@ void Task::run()
     SpinKMatrixMap band_reference_hamiltonian;
     if (compute_band)
     {
-        dataset->mf_band.get_efermi() = reference.get_efermi();
-        if (reference.get_fermi_dirac_reference().enabled)
-            dataset->mf_band.set_fermi_dirac_reference(reference.get_fermi_dirac_reference());
+        update_qsgw_band_occupations(dataset->mf_band, reference);
         band_reference = dataset->mf_band;
         band_reference_hamiltonian = build_reference_hamiltonian(*band_reference);
     }
@@ -957,7 +962,7 @@ void Task::run()
             auto fd = dataset->mf.get_fermi_dirac_reference();
             fd.chemical_potential_ha = dataset->mf.get_efermi();
             dataset->mf.set_fermi_dirac_reference(fd);
-            if (compute_band) dataset->mf_band.set_fermi_dirac_reference(fd);
+            if (compute_band) update_qsgw_band_occupations(dataset->mf_band, dataset->mf);
         }
         dataset->invalidate_compute_objects();
     }
@@ -1634,7 +1639,7 @@ void Task::run()
                 {
                     band_diagonalization = diagonalize_in_reference_basis(
                         dataset->mf_band, *band_reference, mixed_band_hamiltonian);
-                    dataset->mf_band.get_efermi() = occupations.chemical_potential;
+                    update_qsgw_band_occupations(dataset->mf_band, dataset->mf);
                     dataset->is_band_calc_done = true;
                 });
         }
@@ -1651,12 +1656,6 @@ void Task::run()
         {
             qp_rotation = diagonalization.unitary;
             if (compute_band) qp_band_rotation = band_diagonalization->unitary;
-        }
-        if (compute_band && dataset->mf_band.get_fermi_dirac_reference().enabled)
-        {
-            auto fd_ref = dataset->mf_band.get_fermi_dirac_reference();
-            fd_ref.chemical_potential_ha = occupations.chemical_potential;
-            dataset->mf_band.set_fermi_dirac_reference(fd_ref);
         }
         report_hartree(iteration, "updated");
         // Tracking is cheap and independent of the requested U-output interval.

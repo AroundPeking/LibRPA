@@ -450,8 +450,78 @@ void test_selected_methods_against_rational_matrix()
             }
 }
 
+void test_matsubara_two_pole_hardening()
+{
+    const std::vector<double> freqs{0.01, 0.03, 0.07, 0.15, 0.35, 0.85, 2.1, 5.5, 14.0, 40.0};
+    std::vector<cplxdb> points;
+    points.reserve(freqs.size());
+    for (const double w : freqs) points.emplace_back(0.0, w);
+
+    const auto exact = [](cplxdb z) {
+        return cplxdb(0.08, 0.0) / (z - cplxdb(-0.6, 0.0)) +
+               cplxdb(0.05, 0.0) / (z - cplxdb(0.9, 0.0));
+    };
+    const auto one_pole = [](cplxdb z) { return cplxdb(0.05, 0.0) / (z + cplxdb(0.7, 0.0)); };
+
+    std::vector<cplxdb> d_one_pole, d_const, d_sparse;
+    for (std::size_t i = 0; i < points.size(); ++i)
+    {
+        d_one_pole.push_back(one_pole(points[i]));
+        d_const.push_back(cplxdb(0.03, -0.01));
+        d_sparse.push_back(i == 0 ? cplxdb(1.0e-19, -2.0e-19) : cplxdb(0.0, 0.0));
+    }
+    const librpa_int::AnalyContTwoPole fit_1p(points, d_one_pole);
+    assert(std::abs(fit_1p.get(cplxdb(-0.1, 0.0)) - one_pole(cplxdb(-0.1, 0.0))) < 1.0e-12);
+    assert(std::abs(fit_1p.get(cplxdb(0.0, 0.0)) - one_pole(cplxdb(0.0, 0.0))) < 1.0e-12);
+    const librpa_int::AnalyContTwoPole fit_const(points, d_const);
+    assert(std::abs(fit_const.get(cplxdb(0.25, 0.0)) - cplxdb(0.03, -0.01)) < 1.0e-12);
+    const librpa_int::AnalyContTwoPole fit_sparse(points, d_sparse);
+    assert(std::isfinite(fit_sparse.get(cplxdb(0.0, 0.0)).real()));
+    assert(std::isfinite(fit_sparse.get(cplxdb(0.0, 0.0)).imag()));
+
+    // Symmetry-forbidden off-diagonal elements with machine-epsilon roundoff must evaluate
+    // to exact zero instead of fitting spurious poles.
+    CorrelationPotentialSettings settings;
+    settings.anacon_method = LIBRPA_ANACON_PADE;
+    settings.n_params_anacon = -1;
+    settings.is_fd_matsubara = true;
+    settings.mode = CorrelationPotentialMode::ModeB;
+
+    MeanField mf3(1, 1, 3, 3);
+    mf3.get_efermi() = 0.02;
+    mf3.get_eigenvals()[0](0, 0) = -0.08;
+    mf3.get_eigenvals()[0](0, 1) = 0.22;
+    mf3.get_eigenvals()[0](0, 2) = 0.55;
+    std::map<double, Matz> sigma3;
+    for (std::size_t idx = 0; idx < freqs.size(); ++idx)
+    {
+        const double w = freqs[idx];
+        const auto value = exact(cplxdb(0.0, w));
+        Matz m(3, 3);
+        m.zero_out();
+        m(0, 0) = value;
+        m(1, 1) = 2.0 * value;
+        m(2, 2) = 2.0 * value;
+        if (idx == 0)
+        {
+            m(0, 1) = cplxdb(1.0e-18, -0.5e-18);
+            m(1, 0) = cplxdb(1.0e-18, 0.5e-18);
+            m(0, 2) = cplxdb(-0.7e-18, 0.3e-18);
+            m(2, 0) = cplxdb(-0.7e-18, -0.3e-18);
+        }
+        sigma3.emplace(w, m);
+    }
+    const auto vc3 = build_qsgw_correlation_potential(mf3, freqs, sigma3, 0, 0, settings);
+    assert(std::abs(vc3(0, 0) - exact(cplxdb(-0.1, 0.0))) < 1.0e-10);
+    assert(std::abs(vc3(1, 1) - 2.0 * exact(cplxdb(0.2, 0.0))) < 1.0e-10);
+    assert(std::abs(vc3(2, 2) - 2.0 * exact(cplxdb(0.53, 0.0))) < 1.0e-10);
+    assert(vc3(0, 1) == cplxdb(0.0, 0.0) && vc3(1, 0) == cplxdb(0.0, 0.0));
+    assert(vc3(0, 2) == cplxdb(0.0, 0.0) && vc3(2, 0) == cplxdb(0.0, 0.0));
+}
+
 int main()
 {
+    test_matsubara_two_pole_hardening();
     test_selected_methods_against_rational_matrix();
     test_ridge_selection_with_noisy_samples();
     test_mode_a_and_b_match_upstream_pade_without_qsgw_rounding();

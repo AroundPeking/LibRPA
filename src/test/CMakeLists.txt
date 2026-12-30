@@ -536,8 +536,10 @@ if(LIBRPA_USE_LIBRI)
   config_test(test_thermal_gw_spacetime 1)
   config_test(test_thermal_sigc_symmetry 1)
   config_test(test_thermal_sigc_symmetry_api 1)
+  config_test(test_generic_thermal_gw_api 1)
   if(LIBRPA_USE_LIBGDLA)
     target_compile_definitions(test_thermal_sigc_symmetry_api PRIVATE LIBRPA_USE_LIBGDLA)
+    target_compile_definitions(test_generic_thermal_gw_api PRIVATE LIBRPA_USE_LIBGDLA)
   endif()
   add_test(NAME test_thermal_sigc_symmetry_api_mpi4
     COMMAND mpirun -np 4 $<TARGET_FILE:test_thermal_sigc_symmetry_api>)
@@ -546,7 +548,6 @@ if(LIBRPA_USE_LIBRI)
   set_tests_properties(test_thermal_sigc_symmetry test_thermal_sigc_symmetry_mpi4
     test_thermal_sigc_symmetry_api test_thermal_sigc_symmetry_api_mpi4 PROPERTIES
     ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
-  config_test(test_generic_thermal_gw_api 1)
   config_test(test_thermal_gw_prepare 1)
   config_test(test_thermal_headwing_cache 1)
   add_test(NAME test_thermal_headwing_cache_mpi4

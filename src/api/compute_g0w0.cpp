@@ -782,9 +782,12 @@ void librpa_int::api::build_gw_sigma_for_task(
                 !pds->mf.get_fermi_dirac_reference().enabled || !pds->external_thermal_gw_grid)
                 unsupported(
                     "an FD reference, fd_matsubara and an external GW transform are required");
-            if (pds->mf.get_n_spinor() != 1 || opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
+            if ((pds->mf.get_n_spinor() != 1 &&
+                 !(pds->mf.get_n_spinor() == 2 && pds->mf.get_n_spins() == 1)) ||
+                opts.use_kpara_scf_eigvec == LIBRPA_SWITCH_ON)
                 unsupported(
-                    "the reference route requires scalar spin and replicated SCF");
+                    "the reference route requires scalar or SOC (n_spins=1, n_spinor=2) spin and "
+                    "replicated SCF");
             const auto n_bvk_kpoints = static_cast<std::size_t>(pds->pbc.get_n_cells_bvk());
             if (pds->pbc.klist.empty() ||
                 pds->pbc.klist.size() != static_cast<std::size_t>(pds->mf.get_n_kpoints()) ||
